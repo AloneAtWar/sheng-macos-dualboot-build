@@ -70,7 +70,7 @@ def main() -> int:
         f"board.toml macos data_gib -> {MACOS_DATA_GIB} GiB",
     )
 
-    # 2b. Apply upstream PR #211 -Os flag to sheng_macos_defconfig for 16K __PRELINK_TEXT headroom
+    # 2b. Apply upstream PR #211 -Os flag to sheng_macos_defconfig + -Oz on board drivers for 16K __PRELINK_TEXT headroom
     macos_defconfig = args.device / "configs/sheng_macos_defconfig"
     replace_once(
         macos_defconfig,
@@ -79,6 +79,15 @@ def main() -> int:
         'CONFIG_XNU_EXTRA_CFLAGS="-Os -Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"\n',
         "sheng_macos_defconfig add -Os (PR #211) for 16K __PRELINK_TEXT headroom",
     )
+
+    gop_script = args.device / "scripts/build-gop-legacy-display-27.py"
+    gop_text = gop_script.read_text(encoding="utf-8")
+    os_count = gop_text.count("'-Os'")
+    if os_count >= 3:
+        gop_script.write_text(gop_text.replace("'-Os'", "'-Oz'"), encoding="utf-8", newline="\n")
+        print(f"[OK]   {gop_script}: switched {os_count} '-Os' flags -> '-Oz' for __PRELINK_TEXT headroom")
+    else:
+        print(f"[SKIP] {gop_script}: found {os_count} '-Os' flags")
 
     # 3. Update userdata.py flash_command label so generated JSON points to `macos`, never `userdata`
     userdata_py = args.unixnu / "scripts/unixnu/userdata.py"

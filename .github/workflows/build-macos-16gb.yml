@@ -293,7 +293,7 @@ jobs:
           fi
 
       - name: Save build inputs cache
-        if: always() && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
+        if: always() && steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           key: sheng-macos27-dualboot-16gb-v1-${{ runner.os }}-${{ github.run_id }}
@@ -306,7 +306,7 @@ jobs:
             device/.cache/firmware
 
       - name: Save kernel compile records cache
-        if: always() && steps.build-images.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true'
+        if: always() && steps.kernel-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
