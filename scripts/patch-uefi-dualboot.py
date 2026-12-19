@@ -267,6 +267,22 @@ def main() -> int:
         "DXE.inc add ShengCoverKeyboardDxe",
     )
 
+    # 2b. Make SHENG_VENDOR_HW=0 cleanly skip Binaries/sheng in APRIORI.inc and sheng.fdf
+    apriori_inc = args.uefi / "Platforms/Xiaomi/shengPkg/Include/APRIORI.inc"
+    replace_once(
+        apriori_inc,
+        "  INF Binaries/sheng/MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf",
+        "  INF MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf",
+        "APRIORI.inc use open-source DevicePathDxe.inf",
+    )
+    sheng_fdf = args.uefi / "Platforms/Xiaomi/shengPkg/sheng.fdf"
+    replace_once(
+        sheng_fdf,
+        "  !include Include/RAW.inc",
+        "!if $(SHENG_VENDOR_HW) == 1\n  !include Include/RAW.inc\n!endif",
+        "sheng.fdf guard RAW.inc under SHENG_VENDOR_HW=1",
+    )
+
     # 3. Fix ShengKeyInputDxe.c AddToConIn() multi-instance ConIn bug
     key_c = args.uefi / "Platforms/Xiaomi/shengPkg/Drivers/ShengKeyInputDxe/ShengKeyInputDxe.c"
     replace_once(
