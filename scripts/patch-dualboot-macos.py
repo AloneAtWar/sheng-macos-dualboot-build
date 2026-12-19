@@ -70,6 +70,16 @@ def main() -> int:
         f"board.toml macos data_gib -> {MACOS_DATA_GIB} GiB",
     )
 
+    # 2b. Apply upstream PR #211 -Os flag to sheng_macos_defconfig for 16K __PRELINK_TEXT headroom
+    macos_defconfig = args.device / "configs/sheng_macos_defconfig"
+    replace_once(
+        macos_defconfig,
+        "CONFIG_XNU_ARM64_16K_PAGES=y\n",
+        "CONFIG_XNU_ARM64_16K_PAGES=y\n"
+        'CONFIG_XNU_EXTRA_CFLAGS="-Os -Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"\n',
+        "sheng_macos_defconfig add -Os (PR #211) for 16K __PRELINK_TEXT headroom",
+    )
+
     # 3. Update userdata.py flash_command label so generated JSON points to `macos`, never `userdata`
     userdata_py = args.unixnu / "scripts/unixnu/userdata.py"
     replace_once(
