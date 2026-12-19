@@ -361,16 +361,16 @@ def main() -> int:
     )
     replace_once(
         unilib / "Config.c",
-        '      } else if (AsciiStrCmp (Action, "tools") == 0) {\n'
-        '        Entry->Action = UniXNUActionTools;\n'
-        '      } else {',
-        '      } else if (AsciiStrCmp (Action, "tools") == 0) {\n'
-        '        Entry->Action = UniXNUActionTools;\n'
-        '      } else if (AsciiStrCmp (Action, "android") == 0) {\n'
-        '        Entry->Action = UniXNUActionAndroid;\n'
-        '      } else if (AsciiStrCmp (Action, "fastboot") == 0) {\n'
-        '        Entry->Action = UniXNUActionFastboot;\n'
-        '      } else {',
+        '    } else if (AsciiStrCmp (Action, "tools") == 0) {\n'
+        '      Entry->Action = UniXNUActionTools;\n'
+        '    } else {',
+        '    } else if (AsciiStrCmp (Action, "tools") == 0) {\n'
+        '      Entry->Action = UniXNUActionTools;\n'
+        '    } else if (AsciiStrCmp (Action, "android") == 0) {\n'
+        '      Entry->Action = UniXNUActionAndroid;\n'
+        '    } else if (AsciiStrCmp (Action, "fastboot") == 0) {\n'
+        '      Entry->Action = UniXNUActionFastboot;\n'
+        '    } else {',
         "Config.c parse android & fastboot actions",
     )
     replace_once(
