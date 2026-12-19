@@ -1,0 +1,317 @@
+name: Build sheng macOS 27.3 (16GB Dual-Boot)
+
+on:
+  workflow_dispatch:
+    inputs:
+      root_storage:
+        description: Build the 256 GiB macos root image
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-16gb:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      UNIXNU_IPSW_JOBS: 16
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      GITHUB_TOKEN: ${{ github.token }}
+      UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+      UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+      ARTIFACT_RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}
+    steps:
+      - name: Verify build secrets and recipient
+        run: |
+          if [[ ! $UNIXNU_UNIQUE_CHIP_ID =~ ^[0-9a-fA-F]{16}$ ||
+                $UNIXNU_UNIQUE_CHIP_ID == 0000000000000000 ||
+                -z $UNIXNU_LAB_PASSWORD ||
+                ! $ARTIFACT_RECIPIENT =~ ^age1[0-9a-z]+$ ]]; then
+            echo "ERROR: Missing or invalid UNIXNU_UNIQUE_CHIP_ID, UNIXNU_LAB_PASSWORD, or UNIXNU_ARTIFACT_RECIPIENT" >&2
+            exit 1
+          fi
+
+      - name: Check out patch scripts
+        uses: actions/checkout@v4
+        with:
+          path: repo
+          persist-credentials: false
+
+      - name: Check out UniXNU-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: main
+          path: device
+          submodules: recursive
+
+      - name: Check out UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: main
+          path: UniXNU
+          submodules: recursive
+
+      - name: Check out NativeMetal
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: main
+          path: NativeMetal
+
+      - name: Check out uefi-sheng (PR #12 16GB + HyperOS 3)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 5ab39e04dc2a06476681588376efde1631f2bb33
+          path: uefi-sheng
+          submodules: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Apply dual-boot macos partition patch (256 GiB / 230 GiB Data)
+        run: |
+          python3 repo/scripts/patch-dualboot-macos.py --unixnu UniXNU --device device
+          grep -n 'wanted\[\]' device/drivers/ShengUfs/RootLayout.h
+
+      - name: Select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Restore build inputs cache
+        id: build-cache
+        uses: actions/cache/restore@v4
+        with:
+          key: sheng-macos27-dualboot-16gb-v1-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: sheng-macos27-dualboot-16gb-v1-${{ runner.os }}-
+          path: |
+            UniXNU/out/feeds
+            NativeMetal/target
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/native-metal
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            device/drivers/Ath12kWifi/deps
+            device/.cache/firmware
+
+      - name: Install build tools
+        run: |
+          df -h .
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd age blacktop/tap/ipsw glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+      - name: Identify kernel SDK cache
+        id: kernel-sdk
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib, os, subprocess
+          from pathlib import Path
+          version = (
+              subprocess.check_output(['xcodebuild', '-version'])
+              + subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
+              + b'16k-macos-dualboot'
+          )
+          key = "sheng-macos27-kernel-dualboot-" + hashlib.sha256(version).hexdigest()[:16]
+          with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
+              output.write('key=' + key + '\n')
+          PYTHON
+
+      - name: Restore kernel compile records
+        id: kernel-cache
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
+          restore-keys: ${{ steps.kernel-sdk.outputs.key }}-
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+
+      - name: Prepare installation (230 GiB APFS Data seed + root policies)
+        working-directory: UniXNU
+        env:
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+        run: |
+          ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          if [ '${{ inputs.root_storage }}' = true ]; then
+            python3 ../device/scripts/prepare-macos-install.py
+          else
+            python3 ../device/scripts/prepare-macos-install.py --reuse-policies
+          fi
+
+      - name: Build 16GB images (16K + NativeMetal)
+        id: build-images
+        working-directory: device
+        run: |
+          scripts/package.sh \
+            --os macos-27 \
+            --page-size 16k \
+            --ram 16gb \
+            --gpu-backend native \
+            --unixnu ../UniXNU \
+            --uefi ../uefi-sheng
+
+      - name: Verify dual-boot macos target and inspect payload
+        run: |
+          WORK_DIR="UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          test -f "$WORK_DIR/boot/boot-16gb.img"
+          test -f "$WORK_DIR/payload/payload.img"
+          ls -lh "$WORK_DIR/boot/boot-16gb.img" "$WORK_DIR/payload/payload.img" "$WORK_DIR/runtime/data.dbr"
+          grep -q 'wanted\[\] = "macos"' device/drivers/ShengUfs/RootLayout.h
+          echo "=== Payload FAT contents ==="
+          mdir -i "$WORK_DIR/payload/payload.img" ::/EFI/UniXNU
+          mdir -i "$WORK_DIR/payload/payload.img" ::/EFI/UniXNU/Payloads
+          echo "=== Payload unixnu.toml ==="
+          mtype -i "$WORK_DIR/payload/payload.img" ::/EFI/UniXNU/unixnu.toml
+
+      - name: Build macos root image
+        id: build-root
+        if: inputs.root_storage
+        working-directory: UniXNU
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'macos-27']))
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
+          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
+          PY
+
+      - name: Encrypt artifacts with age
+        id: encrypt
+        run: |
+          set -euo pipefail
+          WORK_DIR="UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          mkdir -p release-artifacts
+          for pair in \
+            "$WORK_DIR/boot/boot-16gb.img:boot-16gb.img.age" \
+            "$WORK_DIR/payload/payload.img:payload.img.age" \
+            "$WORK_DIR/runtime/data.dbr:data.dbr.age" \
+            "$WORK_DIR/package.manifest.json:package.manifest.json.age"; do
+            src="${pair%%:*}"
+            dst="${pair##*:}"
+            age -r "$ARTIFACT_RECIPIENT" -o "release-artifacts/$dst" "$src"
+          done
+          if [ '${{ inputs.root_storage }}' = true ] && [ -f "$WORK_DIR/userdata/userdata-root.img" ]; then
+            age -r "$ARTIFACT_RECIPIENT" -o "release-artifacts/macos-root.json.age" "$WORK_DIR/userdata/userdata-root.json"
+            zstd -T0 -3 -c "$WORK_DIR/userdata/userdata-root.img" \
+              | age -r "$ARTIFACT_RECIPIENT" \
+              | split -b 1024m -a 3 - release-artifacts/macos-root.img.zst.age.part-
+          fi
+          cd release-artifacts
+          shasum -a 256 *.age *.age.part-* > SHA256SUMS
+          ls -lh
+
+      - name: Upload encrypted artifacts to Draft Release
+        if: steps.encrypt.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="macos-16gb-run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "sheng macOS 27.3 16GB dual-boot (run #${GITHUB_RUN_NUMBER})" \
+            --notes "Age-encrypted 16GB macOS 27.3 (16K + NativeMetal) targeting dedicated 256 GiB 'macos' partition (230 GiB Data)." \
+            release-artifacts/*
+
+      - name: Encrypt failure logs to Draft Release
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p fail-logs
+          WORK_DIR="UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          tar -czf fail-logs/logs.tar.gz \
+            "$WORK_DIR/logs" \
+            "$WORK_DIR/tree/build/native-metal" \
+            "$WORK_DIR/tree/build/sheng-source-storage" 2>/dev/null || true
+          if [ -s fail-logs/logs.tar.gz ]; then
+            age -r "$ARTIFACT_RECIPIENT" -o fail-logs/build-logs.tar.gz.age fail-logs/logs.tar.gz
+            tag="macos-16gb-fail-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            gh release create "$tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --target "$GITHUB_SHA" \
+              --title "sheng macOS 16GB failed build logs (run #${GITHUB_RUN_NUMBER})" \
+              --notes "Encrypted build logs." \
+              fail-logs/build-logs.tar.gz.age
+          fi
+
+      - name: Save build inputs cache
+        if: always() && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: sheng-macos27-dualboot-16gb-v1-${{ runner.os }}-${{ github.run_id }}
+          path: |
+            UniXNU/out/feeds
+            NativeMetal/target
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/native-metal
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            device/drivers/Ath12kWifi/deps
+            device/.cache/firmware
+
+      - name: Save kernel compile records cache
+        if: always() && steps.build-images.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
