@@ -157,7 +157,7 @@ jobs:
               + subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
               + b'16k-macos-dualboot'
           )
-          key = "sheng-macos27-kernel-dualboot-" + hashlib.sha256(version).hexdigest()[:16]
+          key = "sheng-macos27-kernel-dualboot-v2-" + hashlib.sha256(version).hexdigest()[:16]
           with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
               output.write('key=' + key + '\n')
           PYTHON

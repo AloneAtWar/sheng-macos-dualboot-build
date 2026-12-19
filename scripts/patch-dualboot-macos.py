@@ -70,14 +70,17 @@ def main() -> int:
         f"board.toml macos data_gib -> {MACOS_DATA_GIB} GiB",
     )
 
-    # 2b. Apply upstream PR #211 -Os flag to sheng_macos_defconfig + -Oz on board drivers for 16K __PRELINK_TEXT headroom
+    # 2b. Apply upstream PR #211 -Os + -ffile-prefix-map so long CI workspace paths don't bloat __TEXT,__cstring past __PRELINK_TEXT (0x1db750)
     macos_defconfig = args.device / "configs/sheng_macos_defconfig"
+    ws_root = args.unixnu.resolve().parent
+    tree_root = args.unixnu.resolve() / "out/sheng/macos-27.3-26C5035r/sheng_macos/tree"
+    prefix_flags = f"-ffile-prefix-map={tree_root}=/t -ffile-prefix-map={ws_root}=/w"
     replace_once(
         macos_defconfig,
         "CONFIG_XNU_ARM64_16K_PAGES=y\n",
         "CONFIG_XNU_ARM64_16K_PAGES=y\n"
-        'CONFIG_XNU_EXTRA_CFLAGS="-Os -Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"\n',
-        "sheng_macos_defconfig add -Os (PR #211) for 16K __PRELINK_TEXT headroom",
+        f'CONFIG_XNU_EXTRA_CFLAGS="-Os {prefix_flags} -Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"\n',
+        "sheng_macos_defconfig add -Os + -ffile-prefix-map for 16K __PRELINK_TEXT headroom",
     )
 
     gop_script = args.device / "scripts/build-gop-legacy-display-27.py"
