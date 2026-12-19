@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""Patch latest uefi-sheng (PR #12 16GB + HyperOS 3) and UniXNU UniXNULib for persistent graphical dual-boot.
+
+Adds:
+  1. Open-source ShengUfsBlockIoDxe (read-only FAT32 ESP access on UFS LUN 0)
+  2. Open-source ShengCoverKeyboardDxe (official Nanosic WN8030 magnetic keyboard cover in UEFI menu)
+  3. ShengKeyInputDxe multi-instance ConIn fix (AppendDevicePathInstance)
+  4. MemoryMapLib GCC + UFS MMIO regions & optional ABL initrd (preserving PR #12 16GB + HyperOS 3 carveouts)
+  5. UniXNULib 'android' (HyperOS) and 'fastboot' menu actions via SPMI SDAM 0x7149 / 0x7148
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import shutil
+
+
+SPMI_BOOTFLAG_HELPER = r'''#include "ShengBootFlag.h"
+
+#define SHENG_SPMI_CORE  0x0C400000ULL
+#define SHENG_SPMI_CNFG  0x0C42D000ULL
+#define SHENG_SPMI_OBSV  0x0C440000ULL
+#define SHENG_SPMI_CHNL  0x0C500000ULL
+
+STATIC
+UINT32
+ShengMmioRead32 (
+  IN UINT64  Addr
+  )
+{
+  return *(volatile UINT32 *)(UINTN)Addr;
+}
+
+STATIC
+VOID
+ShengMmioWrite32 (
+  IN UINT64  Addr,
+  IN UINT32  Val
+  )
+{
+  *(volatile UINT32 *)(UINTN)Addr = Val;
+  MemoryFence ();
+}
+
+STATIC
+INT32
+ShengSpmiFindApid (
+  IN  UINT16  Ppid,
+  OUT UINT32  *OwnerOut
+  )
+{
+  UINT32  Ver = ShengMmioRead32 (SHENG_SPMI_CORE);
+  UINT32  Num = ShengMmioRead32 (SHENG_SPMI_CORE + 4) & 0x7FFU;
+  INT32   Found = -1;
+  UINT32  FoundOwner = 0xFFU;
+  UINT32  Index;
+
+  if (((Ver >> 28) != 7U) || (Num == 0U) || (Num > 1024U)) {
+    return -1;
+  }
+
+  for (Index = 0; Index < Num; Index++) {
+    UINT32  Map = ShengMmioRead32 (SHENG_SPMI_CORE + 0x2000ULL + 4ULL * Index);
+    UINT32  Owner;
+    if ((Map == 0U) || (((Map >> 8) & 0xFFFU) != Ppid)) {
+      continue;
+    }
+
+    Owner = ShengMmioRead32 (SHENG_SPMI_CNFG + 4ULL * Index) & 7U;
+    if ((Found < 0) || ((Owner == 0U) && (FoundOwner != 0U))) {
+      Found      = (INT32)Index;
+      FoundOwner = Owner;
+    }
+  }
+
+  if (OwnerOut != NULL) {
+    *OwnerOut = FoundOwner;
+  }
+
+  return Found;
+}
+
+STATIC
+BOOLEAN
+ShengSpmiPoll (
+  IN UINT64  Ch
+  )
+{
+  UINT32  Index;
+  for (Index = 0; Index < 2000U; Index++) {
+    UINT32  St = ShengMmioRead32 (Ch + 0x08ULL);
+    if ((St & 0x1U) != 0U) {
+      return (St & 0xEU) == 0U;
+    }
+    gBS->Stall (1);
+  }
+  return FALSE;
+}
+
+STATIC
+BOOLEAN
+ShengSpmiRead8 (
+  IN  INT32  Apid,
+  IN  UINT8  Reg,
+  OUT UINT8  *Val
+  )
+{
+  UINT64  Ch;
+  UINT32  Try;
+
+  if (Apid < 0) {
+    return FALSE;
+  }
+
+  Ch = SHENG_SPMI_OBSV + 0x20ULL * (UINT32)Apid;
+  for (Try = 0; Try < 5U; Try++) {
+    ShengMmioWrite32 (Ch + 0x00ULL, (1U << 27) | ((UINT32)Reg << 4));
+    if (ShengSpmiPoll (Ch)) {
+      *Val = (UINT8)ShengMmioRead32 (Ch + 0x18ULL);
+      return TRUE;
+    }
+    gBS->Stall (500);
+  }
+  return FALSE;
+}
+
+STATIC
+BOOLEAN
+ShengSpmiWrite8 (
+  IN INT32   Apid,
+  IN UINT32  Owner,
+  IN UINT8   Reg,
+  IN UINT8   Val
+  )
+{
+  UINT64  Ch;
+  if ((Apid < 0) || (Owner != 0U)) {
+    return FALSE;
+  }
+
+  Ch = SHENG_SPMI_CHNL + 0x1000ULL * (UINT32)Apid;
+  ShengMmioWrite32 (Ch + 0x10ULL, Val);
+  ShengMmioWrite32 (Ch + 0x00ULL, (0U << 27) | ((UINT32)Reg << 4));
+  return ShengSpmiPoll (Ch);
+}
+
+STATIC
+EFI_STATUS
+ShengRequestOnceAndroid (
+  VOID
+  )
+{
+  UINT32    Owner = 0xFFU;
+  INT32     Apid  = ShengSpmiFindApid (PIANO_BOOTFLAG_PPID, &Owner);
+  UINT8     Old   = 0;
+  UINT8     Back  = 0xFF;
+  unsigned  Next  = 0;
+
+  if ((Apid < 0) || (Owner != 0U)) {
+    UniXNULog ("action: android SDAM APID lookup failed (apid=%d owner=%u)", Apid, Owner);
+    return EFI_DEVICE_ERROR;
+  }
+
+  if (!ShengSpmiRead8 (Apid, (UINT8)PIANO_BOOTFLAG_OFFSET, &Old)) {
+    UniXNULog ("action: android SDAM read failed");
+    return EFI_DEVICE_ERROR;
+  }
+
+  if (piano_bootflag_apply (Old, PIANO_REQ_ONCE_ANDROID, &Next) != 0) {
+    UniXNULog ("action: android refused foreign SDAM value 0x%02x", Old);
+    return EFI_ACCESS_DENIED;
+  }
+
+  if (!ShengSpmiWrite8 (Apid, Owner, (UINT8)PIANO_BOOTFLAG_OFFSET, (UINT8)Next) ||
+      !ShengSpmiRead8 (Apid, (UINT8)PIANO_BOOTFLAG_OFFSET, &Back) ||
+      (Back != (UINT8)Next)) {
+    UniXNULog ("action: android SDAM write/verify failed (want=0x%02x got=0x%02x)", Next, Back);
+    return EFI_DEVICE_ERROR;
+  }
+
+  UniXNULog ("action: android flag 0x%02x -> 0x%02x; cold reset", Old, Back);
+  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+ShengRequestFastboot (
+  VOID
+  )
+{
+  UINT32  Owner = 0xFFU;
+  INT32   Apid  = ShengSpmiFindApid (PIANO_BOOTFLAG_PPID, &Owner);
+  UINT8   Old   = 0;
+
+  if ((Apid >= 0) && (Owner == 0U) && ShengSpmiRead8 (Apid, 0x48U, &Old)) {
+    (VOID)ShengSpmiWrite8 (Apid, Owner, 0x48U, (UINT8)((Old & 1U) | (0x02U << 1)));
+  }
+
+  UniXNULog ("action: fastboot cold reset");
+  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+  return EFI_SUCCESS;
+}
+'''
+
+
+def replace_once(path: Path, old: str, new: str, label: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    if new in text:
+        print(f"[SKIP] {path.name}: {label}")
+        return
+    count = text.count(old)
+    if count != 1:
+        raise SystemExit(f"ERROR: {path}: expected 1 match for {label}, found {count}")
+    path.write_text(text.replace(old, new, 1), encoding="utf-8", newline="\n")
+    print(f"[OK]   {path.name}: {label}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--unixnu", type=Path, required=True)
+    ap.add_argument("--uefi", type=Path, required=True)
+    ap.add_argument("--mccding", type=Path, required=True)
+    args = ap.parse_args()
+
+    # 1. Copy open-source ShengUfsBlockIoDxe & ShengCoverKeyboardDxe into uefi-sheng
+    drivers_dst = args.uefi / "Platforms/Xiaomi/shengPkg/Drivers"
+    for drv in ("ShengUfsBlockIoDxe", "ShengCoverKeyboardDxe"):
+        src_dir = args.mccding / "firmware/drivers" / drv
+        dst_dir = drivers_dst / drv
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for f in src_dir.iterdir():
+            if f.is_file() and f.suffix in (".c", ".h", ".inf"):
+                shutil.copyfile(f, dst_dir / f.name)
+        print(f"[OK]   Copied {drv} -> {dst_dir}")
+
+    # 2. Wire DXE drivers into sheng.dsc & DXE.inc
+    dsc = args.uefi / "Platforms/Xiaomi/shengPkg/sheng.dsc"
+    replace_once(
+        dsc,
+        "  UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf",
+        "  UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf\n"
+        "  shengPkg/Drivers/ShengUfsBlockIoDxe/ShengUfsBlockIoDxe.inf",
+        "sheng.dsc add ShengUfsBlockIoDxe",
+    )
+    replace_once(
+        dsc,
+        "  shengPkg/Drivers/ShengKeyInputDxe/ShengKeyInputDxe.inf",
+        "  shengPkg/Drivers/ShengKeyInputDxe/ShengKeyInputDxe.inf\n"
+        "  shengPkg/Drivers/ShengCoverKeyboardDxe/ShengCoverKeyboardDxe.inf",
+        "sheng.dsc add ShengCoverKeyboardDxe",
+    )
+
+    dxe_inc = args.uefi / "Platforms/Xiaomi/shengPkg/Include/DXE.inc"
+    replace_once(
+        dxe_inc,
+        "  INF UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf",
+        "  INF UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf\n"
+        "  INF shengPkg/Drivers/ShengUfsBlockIoDxe/ShengUfsBlockIoDxe.inf",
+        "DXE.inc add ShengUfsBlockIoDxe",
+    )
+    replace_once(
+        dxe_inc,
+        "  INF shengPkg/Drivers/ShengKeyInputDxe/ShengKeyInputDxe.inf",
+        "  INF shengPkg/Drivers/ShengKeyInputDxe/ShengKeyInputDxe.inf\n"
+        "  INF shengPkg/Drivers/ShengCoverKeyboardDxe/ShengCoverKeyboardDxe.inf",
+        "DXE.inc add ShengCoverKeyboardDxe",
+    )
+
+    # 3. Fix ShengKeyInputDxe.c AddToConIn() multi-instance ConIn bug
+    key_c = args.uefi / "Platforms/Xiaomi/shengPkg/Drivers/ShengKeyInputDxe/ShengKeyInputDxe.c"
+    replace_once(
+        key_c,
+        "  UINT8       *Old, *New;",
+        "  UINT8       *Old;",
+        "ShengKeyInputDxe remove unused New",
+    )
+    replace_once(
+        key_c,
+        "    //\n"
+        "    // Append: drop the old list's end node, then our node and end.\n"
+        "    //\n"
+        "    New     = Old;\n"
+        "    NewSize = OldSize - sizeof (EFI_DEVICE_PATH_PROTOCOL);\n"
+        "    CopyMem (New + NewSize, &mPath, OurSize);\n"
+        "    NewSize += OurSize;\n"
+        "    Status   = gRT->SetVariable (EFI_CON_IN_VARIABLE_NAME, &gEfiGlobalVariableGuid, Attributes, NewSize, New);",
+        "    //\n"
+        "    // Append as a valid multi-instance device path (preserves ShengCoverKeyboardDxe).\n"
+        "    //\n"
+        "    {\n"
+        "      EFI_DEVICE_PATH_PROTOCOL  *Joined;\n"
+        "      Joined = AppendDevicePathInstance ((EFI_DEVICE_PATH_PROTOCOL *)Old, (EFI_DEVICE_PATH_PROTOCOL *)&mPath);\n"
+        "      if (Joined != NULL) {\n"
+        "        NewSize = GetDevicePathSize (Joined);\n"
+        "        Status  = gRT->SetVariable (EFI_CON_IN_VARIABLE_NAME, &gEfiGlobalVariableGuid, Attributes, NewSize, Joined);\n"
+        "        FreePool (Joined);\n"
+        "      } else {\n"
+        "        Status = EFI_OUT_OF_RESOURCES;\n"
+        "      }\n"
+        "    }",
+        "ShengKeyInputDxe AppendDevicePathInstance fix",
+    )
+
+    # 4. Patch MemoryMapLib.c (keeping PR #12 16GB + HyperOS 3 carveouts intact!)
+    mm_c = args.uefi / "Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c"
+    replace_once(
+        mm_c,
+        '  {"IPC_ROUTER_TOP", 0x00400000, 0x00100000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},',
+        '  {"GCC", 0x00100000, 0x00200000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},\n'
+        '  {"UFS", 0x01D80000, 0x00010000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},\n'
+        '  {"IPC_ROUTER_TOP", 0x00400000, 0x00100000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},',
+        "MemoryMapLib add GCC + UFS MMIO regions",
+    )
+    replace_once(
+        mm_c,
+        "  SHENG_RAM_RANGE Inputs[2];\n",
+        "  SHENG_RAM_RANGE Inputs[2];\n  UINTN InputCount = 0;\n",
+        "MemoryMapLib add InputCount",
+    )
+    replace_once(
+        mm_c,
+        "      FreeCount == 0 || !ShengInitrd (Fdt, &Inputs[0])) { return; }",
+        "      FreeCount == 0) { return; }",
+        "MemoryMapLib make ShengInitrd optional",
+    )
+    replace_once(
+        mm_c,
+        "  Inputs[1] = (SHENG_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};\n"
+        "  for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {",
+        "  if (ShengInitrd (Fdt, &Inputs[InputCount])) { InputCount++; }\n"
+        "  Inputs[InputCount++] = (SHENG_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};\n"
+        "  for (UINTN I = 0; I < InputCount; I++) {",
+        "MemoryMapLib populate dynamic Inputs[]",
+    )
+    replace_once(
+        mm_c,
+        "        for (UINTN K = 0; K < ARRAY_SIZE (Inputs); K++) {",
+        "        for (UINTN K = 0; K < InputCount; K++) {",
+        "MemoryMapLib use InputCount in Keep check",
+    )
+    replace_once(
+        mm_c,
+        "  // Map handoff inputs that lie in gaps in the original firmware map.\n"
+        "  for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {",
+        "  // Map handoff inputs that lie in gaps in the original firmware map.\n"
+        "  for (UINTN I = 0; I < InputCount; I++) {",
+        "MemoryMapLib use InputCount in gap map",
+    )
+
+    # 5. Patch UniXNU UniXNULib for 'android' (HyperOS) & 'fastboot' actions
+    unilib = args.unixnu / "package/UniXNUPkg/Library/UniXNULib"
+    shutil.copyfile(args.mccding / "firmware/selector/bootflag.h", unilib / "ShengBootFlag.h")
+    print("[OK]   Copied bootflag.h -> UniXNULib/ShengBootFlag.h")
+
+    replace_once(
+        unilib / "Internal.h",
+        "  UniXNUActionExit,\n  UniXNUActionTools\n} UNIXNU_ACTION;",
+        "  UniXNUActionExit,\n  UniXNUActionTools,\n  UniXNUActionAndroid,\n  UniXNUActionFastboot\n} UNIXNU_ACTION;",
+        "Internal.h add UniXNUActionAndroid & UniXNUActionFastboot",
+    )
+    replace_once(
+        unilib / "Config.c",
+        '      } else if (AsciiStrCmp (Action, "tools") == 0) {\n'
+        '        Entry->Action = UniXNUActionTools;\n'
+        '      } else {',
+        '      } else if (AsciiStrCmp (Action, "tools") == 0) {\n'
+        '        Entry->Action = UniXNUActionTools;\n'
+        '      } else if (AsciiStrCmp (Action, "android") == 0) {\n'
+        '        Entry->Action = UniXNUActionAndroid;\n'
+        '      } else if (AsciiStrCmp (Action, "fastboot") == 0) {\n'
+        '        Entry->Action = UniXNUActionFastboot;\n'
+        '      } else {',
+        "Config.c parse android & fastboot actions",
+    )
+    replace_once(
+        unilib / "Boot.c",
+        "#include <Protocol/UniXNULoader.h>\n",
+        "#include <Protocol/UniXNULoader.h>\n\n" + SPMI_BOOTFLAG_HELPER + "\n",
+        "Boot.c add SPMI bootflag helpers",
+    )
+    replace_once(
+        unilib / "Boot.c",
+        "    case UniXNUActionExit:\n"
+        "      UniXNULog (\"action: exit\");\n"
+        "      return EFI_SUCCESS;\n"
+        "    default:",
+        "    case UniXNUActionExit:\n"
+        "      UniXNULog (\"action: exit\");\n"
+        "      return EFI_SUCCESS;\n"
+        "    case UniXNUActionAndroid:\n"
+        "      return ShengRequestOnceAndroid ();\n"
+        "    case UniXNUActionFastboot:\n"
+        "      return ShengRequestFastboot ();\n"
+        "    default:",
+        "Boot.c wire UniXNUActionAndroid & UniXNUActionFastboot",
+    )
+
+    print("ALL UEFI dual-boot patches applied cleanly!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

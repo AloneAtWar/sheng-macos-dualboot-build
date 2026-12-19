@@ -1,0 +1,143 @@
+name: Build sheng Dual-Boot Graphical UEFI (16GB + HyperOS 3)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-uefi-dualboot-16gb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out patch scripts
+        uses: actions/checkout@v4
+        with:
+          path: repo
+          persist-credentials: false
+
+      - name: Check out UniXNU-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: main
+          path: device
+          submodules: false
+
+      - name: Check out UniXNU core (with DarwinBoot submodule)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: main
+          path: UniXNU
+          submodules: recursive
+
+      - name: Check out uefi-sheng (PR #12 16GB + HyperOS 3)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 5ab39e04dc2a06476681588376efde1631f2bb33
+          path: uefi-sheng
+          submodules: false
+
+      - name: Check out mccding open-source drivers & selector
+        uses: actions/checkout@v4
+        with:
+          repository: mccding/UniXNU-xiaomipad6spro
+          ref: main
+          path: mccding
+          submodules: false
+
+      - name: Install Linux EDK II + AArch64 build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            clang lld llvm nasm uuid-dev device-tree-compiler python3 python3-venv git
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy lld-link; do
+            ln -sf "$(command -v "$name")" "$TOOLCHAIN_DIR/$name"
+          done
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          clang --version
+          aarch64-linux-gnu-gcc --version
+
+      - name: Build and verify bare-metal sheng-selector
+        run: |
+          make -C mccding/firmware/selector test
+          make -C mccding/firmware/selector all
+          ls -lh mccding/firmware/selector/build/selector.bin
+
+      - name: Apply 16GB + HyperOS 3 graphical dual-boot UEFI patches
+        run: |
+          python3 repo/scripts/patch-uefi-dualboot.py \
+            --unixnu UniXNU \
+            --uefi uefi-sheng \
+            --mccding mccding
+
+      - name: Build SILICIUM_UEFI.fd (SHENG_RAM_GB=16, SHENG_VENDOR_HW=0, SHENG_BOOT_GUARD=0)
+        working-directory: UniXNU
+        env:
+          UNIXNU_FIRMWARE_DEFINES: "SHENG_RAM_GB=16,SHENG_VENDOR_HW=0,SHENG_BOOT_GUARD=0,ENABLE_SECUREBOOT=0,BUILDID_STRING=sheng-dualboot-16gb"
+        run: |
+          ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          ./unixnu build firmware --skip-preflight --uefi ../uefi-sheng --os macos-27
+
+      - name: Verify FVMAIN modules and assemble BootShim + SILICIUM_UEFI.fd
+        run: |
+          FV_DIR="uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB/FV"
+          FD="$FV_DIR/SILICIUM_UEFI.fd"
+          test -f "$FD"
+          FD_SZ=$(stat -c%s "$FD")
+          echo "SILICIUM_UEFI.fd size: $FD_SZ"
+          test "$FD_SZ" -eq 3145728
+
+          # Verify required dual-boot modules are present and BootGuard is absent
+          for mod in ShengUfsBlockIoDxe ShengCoverKeyboardDxe ShengKeyInputDxe DarwinBoot UniXNU; do
+            grep -q "$mod" "$FV_DIR/FVMAIN.inf" || { echo "MISSING $mod in FVMAIN.inf" >&2; exit 1; }
+            echo "[OK] $mod present in FVMAIN.inf"
+          done
+          if grep -q "ShengBootGuardDxe" "$FV_DIR/FVMAIN.inf"; then
+            echo "ERROR: ShengBootGuardDxe must be disabled" >&2
+            exit 1
+          fi
+
+          # Compile BootShim.S identically to UniXNU bootimg.py (FD_BASE=0xA7100000, FD_SIZE=0x300000)
+          mkdir -p out-uefi
+          clang --target=aarch64-none-elf -c \
+            -DFD_BASE=0xA7100000 -DFD_SIZE=0x300000 -DREQUIRES_KERNEL_HEADER=1 \
+            uefi-sheng/BootShim/BootShim.S -o out-uefi/shim.o
+          llvm-objcopy -O binary out-uefi/shim.o out-uefi/shim.bin
+          PAYLOAD_OFF=$(llvm-nm -n out-uefi/shim.o | awk '/ _Payload$/ {print strtonum("0x"$1)}')
+          SHIM_SZ=$(stat -c%s out-uefi/shim.bin)
+          echo "BootShim size=$SHIM_SZ _Payload offset=$PAYLOAD_OFF"
+          test "$SHIM_SZ" -eq "$PAYLOAD_OFF"
+
+          cat out-uefi/shim.bin "$FD" > out-uefi/uefi-payload-dualboot-16gb.bin
+          cp "$FD" out-uefi/SILICIUM_UEFI-dualboot-16gb.fd
+          cp mccding/firmware/selector/build/selector.bin out-uefi/selector.bin
+          cp mccding/tooling/firmware/pack_triboot.py out-uefi/pack_triboot.py
+          cp mccding/tooling/common.py out-uefi/common.py
+          (cd out-uefi && sha256sum selector.bin SILICIUM_UEFI-dualboot-16gb.fd uefi-payload-dualboot-16gb.bin > SHA256SUMS)
+          ls -lh out-uefi/
+
+      - name: Upload dual-boot UEFI artifacts to Draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="uefi-dualboot-16gb-run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "sheng 16GB+HyperOS3 Graphical Dual-Boot UEFI (run #${GITHUB_RUN_NUMBER})" \
+            --notes "Open-source 16GB+HyperOS3 UEFI (PR #12 memmap + ShengUfsBlockIoDxe + ShengCoverKeyboardDxe + ShengBootFlag) and bare-metal sheng-selector." \
+            out-uefi/selector.bin \
+            out-uefi/SILICIUM_UEFI-dualboot-16gb.fd \
+            out-uefi/uefi-payload-dualboot-16gb.bin \
+            out-uefi/pack_triboot.py \
+            out-uefi/common.py \
+            out-uefi/SHA256SUMS
