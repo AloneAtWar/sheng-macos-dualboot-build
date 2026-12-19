@@ -21,6 +21,7 @@ jobs:
       GITHUB_TOKEN: ${{ github.token }}
       UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
       UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+      UNIXNU_DEVAUTH_ONLINE_KEY_B64: ${{ secrets.UNIXNU_DEVAUTH_ONLINE_KEY_B64 }}
       ARTIFACT_RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}
     steps:
       - name: Verify build secrets and recipient
@@ -43,7 +44,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU-sheng
-          ref: main
+          ref: c47c499ceeb150dc9306ece997b72ccffcb27d51
           path: device
           submodules: recursive
 
@@ -51,7 +52,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          ref: main
+          ref: 185d7baba4d5402c680982607f5dc7d68f119336
           path: UniXNU
           submodules: recursive
 
@@ -59,7 +60,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/NativeMetal
-          ref: main
+          ref: 82c2454f2289ec37954a408a5d9f8cbb690046c2
           path: NativeMetal
 
       - name: Check out uefi-sheng (PR #12 16GB + HyperOS 3)
@@ -74,10 +75,12 @@ jobs:
         with:
           python-version: '3.14'
 
-      - name: Apply dual-boot macos partition patch (256 GiB / 230 GiB Data)
+      - name: Apply dual-boot macos partition and online keyboard auth patches
         run: |
           python3 repo/scripts/patch-dualboot-macos.py --unixnu UniXNU --device device
           grep -n 'wanted\[\]' device/drivers/ShengUfs/RootLayout.h
+          python3 device/scripts/check-wn8030-host.py
+          python3 device/scripts/check-devauth-host.py
 
       - name: Select Xcode
         run: |
@@ -209,6 +212,8 @@ jobs:
           echo "=== Payload FAT contents ==="
           mdir -i "$WORK_DIR/payload/payload.img" ::/EFI/UniXNU
           mdir -i "$WORK_DIR/payload/payload.img" ::/EFI/UniXNU/Payloads
+          echo "=== Data seed SHA-256 ==="
+          shasum -a 256 "$WORK_DIR/runtime/data.dbr"
           echo "=== Payload unixnu.toml ==="
           mtype -i "$WORK_DIR/payload/payload.img" ::/EFI/UniXNU/unixnu.toml
 
@@ -252,6 +257,7 @@ jobs:
               | split -b 1024m -a 3 - release-artifacts/macos-root.img.zst.age.part-
           fi
           cd release-artifacts
+          shopt -s nullglob
           shasum -a 256 *.age *.age.part-* > SHA256SUMS
           ls -lh
 
