@@ -44,7 +44,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU-sheng
-          ref: c47c499ceeb150dc9306ece997b72ccffcb27d51
+          ref: 82c7918d64323ac8065adec9df01e9d21eb29db4
           path: device
           submodules: recursive
 
@@ -52,7 +52,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          ref: 185d7baba4d5402c680982607f5dc7d68f119336
+          ref: f6d2ecbb5efb16acddbdfba6dba3b93abda0a144
           path: UniXNU
           submodules: recursive
 
@@ -60,7 +60,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/NativeMetal
-          ref: 82c2454f2289ec37954a408a5d9f8cbb690046c2
+          ref: 24d15979cf470f90b312c2c5db42f41a80638e0b
           path: NativeMetal
 
       - name: Check out uefi-sheng (PR #12 16GB + HyperOS 3)
@@ -81,6 +81,7 @@ jobs:
           grep -n 'wanted\[\]' device/drivers/ShengUfs/RootLayout.h
           python3 device/scripts/check-wn8030-host.py
           python3 device/scripts/check-devauth-host.py
+          python3 device/scripts/check-sensors-fastrpc-host.py
 
       - name: Select Xcode
         run: |

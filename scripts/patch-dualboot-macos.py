@@ -104,6 +104,25 @@ def main() -> int:
     # 4. Patch Nanosic WN8030 + QTEE devauth for 0x2010 online-key (0x40000002) auth via FS Listener 0x0A
     patch_online_keyboard_auth(args.device)
 
+    # 5. Upstream PR #249 compile + __PRELINK_TEXT fix (ShengFastRpc.cpp missing header & 107 KiB registry blob section)
+    fastrpc_cpp = args.device / "package/ShengFastRpc.cpp"
+    if fastrpc_cpp.is_file():
+        replace_once(
+            fastrpc_cpp,
+            "#include <IOKit/IODeviceMemory.h>\n#include <IOKit/IOMemoryMap.h>\n#include <kern/thread.h>\n",
+            "#include <IOKit/IODeviceMemory.h>\n#include <kern/thread.h>\n",
+            "ShengFastRpc.cpp remove non-existent <IOKit/IOMemoryMap.h> (declared in IOMemoryDescriptor.h)",
+        )
+    sensors_reg_h = args.device / "package/ShengSensorsRegistryData.h"
+    if sensors_reg_h.is_file():
+        replace_once(
+            sensors_reg_h,
+            "static const uint8_t kShengSensorRegBlob[107300] = {\n",
+            "#ifdef KERNEL\n__attribute__((section(\"__DATA_CONST,__const\")))\n#endif\n"
+            "static const uint8_t kShengSensorRegBlob[107300] = {\n",
+            "ShengSensorsRegistryData.h move 107 KiB kShengSensorRegBlob to __DATA_CONST for __PRELINK_TEXT headroom",
+        )
+
     # Sanity verification of capacity math
     cap_bytes = (MACOS_LAST_LBA - MACOS_FIRST_LBA + 1) * 4096
     expected_bytes = 256 * 1024**3
