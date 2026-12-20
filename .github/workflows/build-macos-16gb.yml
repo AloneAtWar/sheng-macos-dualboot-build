@@ -44,7 +44,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU-sheng
-          ref: 82c7918d64323ac8065adec9df01e9d21eb29db4
+          ref: 2b40a2c0536be2c24b99a9dc94255519741e6e66
           path: device
           submodules: recursive
 

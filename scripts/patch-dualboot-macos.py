@@ -104,15 +104,8 @@ def main() -> int:
     # 4. Patch Nanosic WN8030 + QTEE devauth for 0x2010 online-key (0x40000002) auth via FS Listener 0x0A
     patch_online_keyboard_auth(args.device)
 
-    # 5. Upstream PR #249 compile + __PRELINK_TEXT fix (ShengFastRpc.cpp missing header & 107 KiB registry blob section)
-    fastrpc_cpp = args.device / "package/ShengFastRpc.cpp"
-    if fastrpc_cpp.is_file():
-        replace_once(
-            fastrpc_cpp,
-            "#include <IOKit/IODeviceMemory.h>\n#include <IOKit/IOMemoryMap.h>\n#include <kern/thread.h>\n",
-            "#include <IOKit/IODeviceMemory.h>\n#include <kern/thread.h>\n",
-            "ShengFastRpc.cpp remove non-existent <IOKit/IOMemoryMap.h> (declared in IOMemoryDescriptor.h)",
-        )
+    # 5. Keep the registry blob out of __PRELINK_TEXT to preserve headroom on 16K kernels.
+    # Upstream PR #251 already fixes ShengFastRpc.cpp's includes and C++23 -Werror issues.
     sensors_reg_h = args.device / "package/ShengSensorsRegistryData.h"
     if sensors_reg_h.is_file():
         replace_once(
