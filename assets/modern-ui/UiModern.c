@@ -92,20 +92,19 @@ typedef struct {
   BOOLEAN                        HeroDockMode;
   UINTN                          EntryCount;
   UINTN                          DefaultIndex;
+  UINTN                          CountdownIndex;
   UINTN                          TotalTimeoutSec;
   INTN                           ActiveCountdownSec;
   INTN                           ProgressRemainingMs;
   INTN                           ProgressTotalMs;
   BOOLEAN                        CountdownActive;
   BOOLEAN                        HasPreciseProgress;
-  INT32                          LastTopFill256;
   INT32                          LastCardFill256;
   CONST UNIXNU_CONFIG            *LastConfig;
   MODERN_ENTRY_BOX               Boxes[MODERN_MAX_ENTRIES];
   UINT32                         BrandY;
   UINT32                         StatusY;
   UINT32                         StatusH;
-  UINT32                         ProgressY;
   UINT32                         NoticeY;
   UINT32                         NoticeH;
   UINT32                         KeybindY;
@@ -2073,61 +2072,19 @@ DrawProgressBarFp (
   }
 }
 
-STATIC
-VOID
-BlitTopProgressBar (
-  IN UNIXNU_UI  *Ui,
-  IN INT32      FillW256,
-  IN BOOLEAN    DrawBar
-  )
-{
-  INT32                          BarW;
-  INT32                          BarH;
-  INT32                          BarX;
-  INT32                          BarY;
-  INT32                          Pad;
-  UINT32                         Sx;
-  UINT32                         Sy;
-  UINT32                         Sw;
-  UINT32                         Sh;
-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Tile;
-
-  if ((Ui == NULL) || (Ui->Gop == NULL)) {
-    return;
-  }
-
-  BarW = (INT32)ModernScale (340U);
-  BarH = (INT32)ModernScale (6U);
-  BarX = ((INT32)Ui->Width - BarW) / 2;
-  BarY = (INT32)mModern.ProgressY;
-  Pad  = 2;
-
-  Sx = (UINT32)MAX (0, BarX - Pad);
-  Sy = (UINT32)MAX (0, BarY - Pad);
-  Sw = MIN (Ui->Width - Sx, (UINT32)(BarW + Pad * 2));
-  Sh = MIN (Ui->Height - Sy, (UINT32)(BarH + Pad * 2));
-  if ((Sw == 0U) || (Sh == 0U)) {
-    return;
-  }
-
-  Tile = GetBarTileBuf ((UINTN)Sw * Sh);
-  if (Tile == NULL) {
-    return;
-  }
-
-  CopyBgStrip (Tile, Sx, Sy, Sw, Sh);
-  if (DrawBar) {
-    DrawProgressBarFp (Tile, Sw, Sh, BarX - (INT32)Sx, BarY - (INT32)Sy, BarW, BarH, FillW256);
-  }
-
-  Ui->Gop->Blt (Ui->Gop, Tile, EfiBltBufferToVideo, 0, 0, Sx, Sy, Sw, Sh, 0);
-}
+typedef enum {
+  ModernCardIndNone,
+  ModernCardIndPaused,
+  ModernCardIndProgress
+} MODERN_CARD_INDICATOR;
 
 STATIC
 VOID
-BlitCardProgressBar (
-  IN UNIXNU_UI  *Ui,
-  IN INT32      FillW256
+BlitCardIndicator (
+  IN UNIXNU_UI              *Ui,
+  IN UINTN                  Index,
+  IN MODERN_CARD_INDICATOR  Mode,
+  IN INT32                  FillW256
   )
 {
   CONST MODERN_ENTRY_BOX         *Box;
@@ -2136,7 +2093,9 @@ BlitCardProgressBar (
   INT32                          BarH;
   INT32                          BarX;
   INT32                          BarY;
-  INT32                          Pad;
+  INT32                          PadX;
+  INT32                          PadTop;
+  INT32                          PadBot;
   UINT32                         Sx;
   UINT32                         Sy;
   UINT32                         Sw;
@@ -2149,12 +2108,12 @@ BlitCardProgressBar (
   UINT32                         Col;
 
   if ((Ui == NULL) || (Ui->Gop == NULL) || !mModern.HeroDockMode ||
-      (mModern.DefaultIndex >= mModern.EntryCount) || (mModern.DefaultIndex >= MODERN_MAX_ENTRIES))
+      (Index >= mModern.EntryCount) || (Index >= MODERN_MAX_ENTRIES))
   {
     return;
   }
 
-  Box = &mModern.Boxes[mModern.DefaultIndex];
+  Box = &mModern.Boxes[Index];
   if (!Box->IsHero || (Box->W == 0U) || (Box->H == 0U)) {
     return;
   }
@@ -2164,15 +2123,17 @@ BlitCardProgressBar (
   BarW     = (INT32)Box->W - BarInset * 2;
   BarX     = (INT32)Box->X + BarInset;
   BarY     = (INT32)Box->Y + (INT32)Box->H - (INT32)ModernScale (48U);
-  Pad      = 2;
+  PadX     = 2;
+  PadTop   = 2;
+  PadBot   = 2 + (INT32)ModernScale (3U);
   if (BarW <= 0) {
     return;
   }
 
-  Sx = (UINT32)MAX (0, BarX - Pad);
-  Sy = (UINT32)MAX (0, BarY - Pad);
-  Sw = MIN (Ui->Width - Sx, (UINT32)(BarW + Pad * 2));
-  Sh = MIN (Ui->Height - Sy, (UINT32)(BarH + Pad * 2));
+  Sx = (UINT32)MAX (0, BarX - PadX);
+  Sy = (UINT32)MAX (0, BarY - PadTop);
+  Sw = MIN (Ui->Width - Sx, (UINT32)(BarW + PadX * 2));
+  Sh = MIN (Ui->Height - Sy, (UINT32)(BarH + PadTop + PadBot));
   if ((Sw == 0U) || (Sh == 0U)) {
     return;
   }
@@ -2183,7 +2144,7 @@ BlitCardProgressBar (
   }
 
   //
-  // Reconstruct the exact glass card interior pixels behind the progress bar
+  // Reconstruct the exact glass card interior pixels behind the bottom indicator
   // (matches DrawGlassCard bit-for-bit without redrawing the full card).
   //
   CopyBgStrip (Tile, Sx, Sy, Sw, Sh);
@@ -2214,7 +2175,21 @@ BlitCardProgressBar (
     }
   }
 
-  DrawProgressBarFp (Tile, Sw, Sh, BarX - (INT32)Sx, BarY - (INT32)Sy, BarW, BarH, FillW256);
+  if (Mode == ModernCardIndProgress) {
+    DrawProgressBarFp (Tile, Sw, Sh, BarX - (INT32)Sx, BarY - (INT32)Sy, BarW, BarH, FillW256);
+  } else if (Mode == ModernCardIndPaused) {
+    INT32  IndW;
+    INT32  IndH;
+    INT32  IndX;
+    INT32  IndY;
+
+    IndW = (INT32)ModernScale (84U);
+    IndH = (INT32)ModernScale (5U);
+    IndX = (INT32)Box->X + ((INT32)Box->W - IndW) / 2 - (INT32)Sx;
+    IndY = (INT32)Box->Y + (INT32)Box->H - (INT32)ModernScale (46U) - (INT32)Sy;
+    DrawSdfPill (Tile, Sw, Sh, IndX, IndY, IndW, IndH, IndH / 2, mColAccent, 245U, mColAccentHi, 100U, 256);
+  }
+
   Ui->Gop->Blt (Ui->Gop, Tile, EfiBltBufferToVideo, 0, 0, Sx, Sy, Sw, Sh, 0);
 }
 
@@ -2443,10 +2418,10 @@ RenderHeroCard (
 
   //
   // Bottom accent indicator:
-  //   - Slim animated countdown progress bar on the default card during countdown
+  //   - Slim animated 50 FPS center-converging progress bar on the active countdown card
   //   - Subtle centered luminous accent pill on the active card when paused
   //
-  if (mModern.CountdownActive && (Index == Config->DefaultIndex) &&
+  if (mModern.CountdownActive && (Index == mModern.CountdownIndex) &&
       (mModern.HasPreciseProgress || (mModern.ActiveCountdownSec >= 0)))
   {
     INT32  BarInset;
@@ -2770,7 +2745,6 @@ UniXNUUiModernInit (
   ZeroMem (&mModern, sizeof (mModern));
   mModern.ActiveCountdownSec  = -1;
   mModern.ProgressRemainingMs = -1;
-  mModern.LastTopFill256      = -1;
   mModern.LastCardFill256     = -1;
 
   Sx = (UINT32)(((UINT64)Ui->Width  * 1000ULL) / 3048ULL);
@@ -2817,13 +2791,13 @@ UniXNUUiModernDrawFrame (
   Count = MIN (Config->EntryCount, (UINTN)MODERN_MAX_ENTRIES);
   mModern.EntryCount          = Count;
   mModern.DefaultIndex        = Config->DefaultIndex;
+  mModern.CountdownIndex      = Config->DefaultIndex;
   mModern.TotalTimeoutSec     = (Config->Timeout > 0) ? (UINTN)Config->Timeout : Config->FallbackTimeout;
   mModern.ActiveCountdownSec  = -1;
   mModern.ProgressRemainingMs = -1;
   mModern.ProgressTotalMs     = 0;
   mModern.CountdownActive     = FALSE;
   mModern.HasPreciseProgress  = FALSE;
-  mModern.LastTopFill256      = -1;
   mModern.LastCardFill256     = -1;
   mModern.LastConfig          = Config;
   Ui->VisibleRows             = Count;
@@ -2862,8 +2836,7 @@ UniXNUUiModernDrawFrame (
   BrandH            = ModernFontHeight (&mModernFontBrand);
   mModern.BrandY    = ModernScale (164U);
   mModern.StatusY   = mModern.BrandY + BrandH + ModernScale (16U);
-  mModern.StatusH   = ModernFontHeight (&mModernFontBody) + ModernScale (40U);
-  mModern.ProgressY = mModern.StatusY + ModernFontHeight (&mModernFontBody) + ModernScale (18U);
+  mModern.StatusH   = ModernFontHeight (&mModernFontBody) + ModernScale (16U);
   mModern.KeybindH  = ModernFontHeight (&mModernFontCaption) + ModernScale (28U);
   mModern.KeybindY  = Ui->Height - ModernScale (130U);
   mModern.NoticeH   = ModernFontHeight (&mModernFontBody) + ModernScale (44U);
@@ -2937,7 +2910,7 @@ UniXNUUiModernDrawFrame (
 
       DockGap  = ModernScale (92U);
       GroupH   = CardH + ((UtilCount > 0U) ? (DockGap + PillH) : 0U);
-      AvailTop = mModern.ProgressY + ModernScale (36U);
+      AvailTop = mModern.StatusY + mModern.StatusH + ModernScale (24U);
       AvailBot = mModern.NoticeY - ModernScale (20U);
       if (AvailBot > AvailTop + GroupH) {
         HeroY = AvailTop + (AvailBot - AvailTop - GroupH) / 2U;
@@ -3000,7 +2973,7 @@ UniXNUUiModernDrawFrame (
     ListW    = Ui->Portrait ? (Ui->Width * 84U / 100U) : MIN (ModernScale (1120U), Ui->Width * 76U / 100U);
     CardH    = ModernScale (96U);
     Gap      = ModernScale (22U);
-    AvailTop = mModern.ProgressY + ModernScale (32U);
+    AvailTop = mModern.StatusY + mModern.StatusH + ModernScale (24U);
     AvailBot = mModern.NoticeY - ModernScale (24U);
     if ((Count > 0U) && (AvailBot > AvailTop)) {
       UINT32  MaxPer;
@@ -3069,12 +3042,13 @@ VOID
 UniXNUUiModernUpdateProgress (
   IN UNIXNU_UI            *Ui,
   IN CONST UNIXNU_CONFIG  *Config,
+  IN UINTN                TargetIndex,
   IN INTN                 RemainingMs,
   IN INTN                 TotalMs
   )
 {
   BOOLEAN  WasActive;
-  INT32    TopFill256;
+  UINTN    PrevIndex;
 
   if ((Ui == NULL) || (Ui->Gop == NULL)) {
     return;
@@ -3085,9 +3059,10 @@ UniXNUUiModernUpdateProgress (
   }
 
   WasActive = mModern.CountdownActive;
+  PrevIndex = mModern.CountdownIndex;
 
   //
-  // Pause / hide countdown progress bars (user took over or no timeout).
+  // Pause / hide countdown progress bar (user pressed Esc, moved to utility, or no timeout).
   //
   if ((RemainingMs < 0) || (TotalMs <= 0)) {
     mModern.CountdownActive     = FALSE;
@@ -3095,18 +3070,20 @@ UniXNUUiModernUpdateProgress (
     mModern.ProgressRemainingMs = -1;
     mModern.ProgressTotalMs     = 0;
     mModern.ActiveCountdownSec  = -1;
-    mModern.LastTopFill256      = -1;
     mModern.LastCardFill256     = -1;
 
-    if (WasActive) {
-      BlitTopProgressBar (Ui, 0, FALSE);
-      if (mModern.HeroDockMode &&
-          (mModern.LastConfig != NULL) &&
-          (mModern.DefaultIndex < mModern.EntryCount) &&
-          mModern.Boxes[mModern.DefaultIndex].IsHero)
-      {
-        RenderHeroCard (Ui, mModern.LastConfig, mModern.DefaultIndex, mModern.Boxes[mModern.DefaultIndex].Selected);
-      }
+    if (WasActive &&
+        mModern.HeroDockMode &&
+        (PrevIndex < mModern.EntryCount) &&
+        (PrevIndex < MODERN_MAX_ENTRIES) &&
+        mModern.Boxes[PrevIndex].IsHero)
+    {
+      BlitCardIndicator (
+        Ui,
+        PrevIndex,
+        mModern.Boxes[PrevIndex].Selected ? ModernCardIndPaused : ModernCardIndNone,
+        0
+        );
     }
 
     return;
@@ -3116,37 +3093,51 @@ UniXNUUiModernUpdateProgress (
     RemainingMs = TotalMs;
   }
 
+  if (TargetIndex >= mModern.EntryCount) {
+    TargetIndex = mModern.DefaultIndex;
+  }
+
+  //
+  // If countdown moved away from another hero card, cleanly clear the previous card's indicator.
+  //
+  if (WasActive &&
+      (PrevIndex != TargetIndex) &&
+      mModern.HeroDockMode &&
+      (PrevIndex < mModern.EntryCount) &&
+      (PrevIndex < MODERN_MAX_ENTRIES) &&
+      mModern.Boxes[PrevIndex].IsHero)
+  {
+    BlitCardIndicator (
+      Ui,
+      PrevIndex,
+      mModern.Boxes[PrevIndex].Selected ? ModernCardIndPaused : ModernCardIndNone,
+      0
+      );
+  }
+
   mModern.CountdownActive     = TRUE;
   mModern.HasPreciseProgress  = TRUE;
+  mModern.CountdownIndex      = TargetIndex;
   mModern.ProgressRemainingMs = RemainingMs;
   mModern.ProgressTotalMs     = TotalMs;
   mModern.ActiveCountdownSec  = (RemainingMs + 999) / 1000;
 
-  TopFill256 = ComputeProgressFill256 ((INT32)ModernScale (340U), RemainingMs, TotalMs);
-  if (!WasActive || (TopFill256 != mModern.LastTopFill256)) {
-    BlitTopProgressBar (Ui, TopFill256, TRUE);
-    mModern.LastTopFill256 = TopFill256;
-  }
-
   if (mModern.HeroDockMode &&
-      (mModern.DefaultIndex < mModern.EntryCount) &&
-      mModern.Boxes[mModern.DefaultIndex].IsHero)
+      (TargetIndex < mModern.EntryCount) &&
+      (TargetIndex < MODERN_MAX_ENTRIES) &&
+      mModern.Boxes[TargetIndex].IsHero)
   {
     INT32  CardBarW;
     INT32  CardFill256;
 
-    CardBarW    = (INT32)mModern.Boxes[mModern.DefaultIndex].W - (INT32)ModernScale (64U) * 2;
+    CardBarW    = (INT32)mModern.Boxes[TargetIndex].W - (INT32)ModernScale (64U) * 2;
     CardFill256 = ComputeProgressFill256 (CardBarW, RemainingMs, TotalMs);
-    if (!WasActive) {
-      if (mModern.LastConfig != NULL) {
-        RenderHeroCard (Ui, mModern.LastConfig, mModern.DefaultIndex, mModern.Boxes[mModern.DefaultIndex].Selected);
-      }
-
-      mModern.LastCardFill256 = CardFill256;
-    } else if (CardFill256 != mModern.LastCardFill256) {
-      BlitCardProgressBar (Ui, CardFill256);
+    if (!WasActive || (PrevIndex != TargetIndex) || (CardFill256 != mModern.LastCardFill256)) {
+      BlitCardIndicator (Ui, TargetIndex, ModernCardIndProgress, CardFill256);
       mModern.LastCardFill256 = CardFill256;
     }
+  } else {
+    mModern.LastCardFill256 = -1;
   }
 }
 
@@ -3178,27 +3169,23 @@ UniXNUUiModernDrawStatus (
     WasActive       = mModern.CountdownActive;
     PrevSec         = mModern.ActiveCountdownSec;
     IsCountdownText = ParseCountdownSeconds (Text, &RemainSec);
+    BandH           = mModern.StatusH;
 
     //
     // When millisecond-precise progress is actively driven by UpdateProgress,
-    // redraw ONLY the text strip above the top progress bar so integer-second
-    // flips never snap or flicker either progress bar.
+    // redraw ONLY the status text strip so integer-second flips never touch the
+    // card progress bar.
     //
     if (IsCountdownText && mModern.HasPreciseProgress && mModern.CountdownActive) {
-      UINT32  TextBandH;
-
       mModern.ActiveCountdownSec = (INTN)RemainSec;
-      TextBandH                  = (mModern.ProgressY > mModern.StatusY + 2U)
-                                   ? (mModern.ProgressY - mModern.StatusY - 2U)
-                                   : ModernFontHeight (&mModernFontBody);
-      Tile = BeginTile (0U, mModern.StatusY, Ui->Width, TextBandH);
+      Tile                       = BeginTile (0U, mModern.StatusY, Ui->Width, BandH);
       if (Tile != NULL) {
         if (Text[0] != L'\0') {
           Tw = MeasureModernText (&mModernFontBody, Text);
           DrawModernText (
             Tile,
             Ui->Width,
-            TextBandH,
+            BandH,
             ((INT32)Ui->Width - (INT32)MIN (Tw, Ui->Width - ModernScale (160U))) / 2,
             0,
             &mModernFontBody,
@@ -3209,7 +3196,7 @@ UniXNUUiModernDrawStatus (
             );
         }
 
-        CommitTile (Ui, Tile, 0U, mModern.StatusY, Ui->Width, TextBandH);
+        CommitTile (Ui, Tile, 0U, mModern.StatusY, Ui->Width, BandH);
       }
 
       return;
@@ -3231,12 +3218,10 @@ UniXNUUiModernDrawStatus (
       mModern.ActiveCountdownSec  = -1;
       mModern.ProgressRemainingMs = -1;
       mModern.ProgressTotalMs     = 0;
-      mModern.LastTopFill256      = -1;
       mModern.LastCardFill256     = -1;
     }
 
-    BandH = mModern.StatusH;
-    Tile  = BeginTile (0U, mModern.StatusY, Ui->Width, BandH);
+    Tile = BeginTile (0U, mModern.StatusY, Ui->Width, BandH);
     if (Tile != NULL) {
       if (Text[0] != L'\0') {
         Tw = MeasureModernText (&mModernFontBody, Text);
@@ -3254,40 +3239,35 @@ UniXNUUiModernDrawStatus (
           );
       }
 
-      if (mModern.CountdownActive && (mModern.ActiveCountdownSec >= 0)) {
-        INT32  BarW;
-        INT32  BarH;
-        INT32  FillW256;
-
-        BarW     = (INT32)ModernScale (340U);
-        BarH     = (INT32)ModernScale (6U);
-        FillW256 = ComputeProgressFill256 (BarW, mModern.ProgressRemainingMs, mModern.ProgressTotalMs);
-        DrawProgressBarFp (
-          Tile,
-          Ui->Width,
-          BandH,
-          ((INT32)Ui->Width - BarW) / 2,
-          (INT32)(mModern.ProgressY - mModern.StatusY),
-          BarW,
-          BarH,
-          FillW256
-          );
-        mModern.LastTopFill256 = FillW256;
-      }
-
       CommitTile (Ui, Tile, 0U, mModern.StatusY, Ui->Width, BandH);
     }
 
     //
-    // Sync the slim bottom countdown indicator inside the default hero card.
+    // Fallback sync for the single card bottom indicator when UpdateProgress
+    // was not driving millisecond updates directly.
     //
     if (mModern.HeroDockMode &&
-        (mModern.LastConfig != NULL) &&
-        (mModern.DefaultIndex < mModern.EntryCount) &&
-        mModern.Boxes[mModern.DefaultIndex].IsHero &&
+        (mModern.CountdownIndex < mModern.EntryCount) &&
+        (mModern.CountdownIndex < MODERN_MAX_ENTRIES) &&
+        mModern.Boxes[mModern.CountdownIndex].IsHero &&
         ((WasActive != mModern.CountdownActive) || (PrevSec != mModern.ActiveCountdownSec)))
     {
-      RenderHeroCard (Ui, mModern.LastConfig, mModern.DefaultIndex, mModern.Boxes[mModern.DefaultIndex].Selected);
+      if (mModern.CountdownActive && (mModern.ActiveCountdownSec >= 0)) {
+        INT32  CardBarW;
+        INT32  CardFill256;
+
+        CardBarW    = (INT32)mModern.Boxes[mModern.CountdownIndex].W - (INT32)ModernScale (64U) * 2;
+        CardFill256 = ComputeProgressFill256 (CardBarW, mModern.ProgressRemainingMs, mModern.ProgressTotalMs);
+        BlitCardIndicator (Ui, mModern.CountdownIndex, ModernCardIndProgress, CardFill256);
+        mModern.LastCardFill256 = CardFill256;
+      } else {
+        BlitCardIndicator (
+          Ui,
+          mModern.CountdownIndex,
+          mModern.Boxes[mModern.CountdownIndex].Selected ? ModernCardIndPaused : ModernCardIndNone,
+          0
+          );
+      }
     }
 
     return;
