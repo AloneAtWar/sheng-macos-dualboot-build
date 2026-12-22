@@ -85,6 +85,8 @@ typedef struct {
   EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *BgBuf;
   UINT32                         BgW;
   UINT32                         BgH;
+  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *BarTileBuf;
+  UINTN                          BarTileCap;
   BOOLEAN                        HasWallpaper;
   UINT32                         Scale1000;
   BOOLEAN                        HeroDockMode;
@@ -92,7 +94,12 @@ typedef struct {
   UINTN                          DefaultIndex;
   UINTN                          TotalTimeoutSec;
   INTN                           ActiveCountdownSec;
+  INTN                           ProgressRemainingMs;
+  INTN                           ProgressTotalMs;
   BOOLEAN                        CountdownActive;
+  BOOLEAN                        HasPreciseProgress;
+  INT32                          LastTopFill256;
+  INT32                          LastCardFill256;
   CONST UNIXNU_CONFIG            *LastConfig;
   MODERN_ENTRY_BOX               Boxes[MODERN_MAX_ENTRIES];
   UINT32                         BrandY;
@@ -742,24 +749,45 @@ LoadEspWallpaper (
 
 STATIC
 EFI_GRAPHICS_OUTPUT_BLT_PIXEL *
-BeginTile (
-  IN UINT32  X,
-  IN UINT32  Y,
-  IN UINT32  W,
-  IN UINT32  H
+GetBarTileBuf (
+  IN UINTN  Pixels
   )
 {
-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Tile;
-  UINT32                         Row;
+  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buf;
 
-  if ((W == 0U) || (H == 0U)) {
+  if (Pixels == 0U) {
     return NULL;
   }
 
-  Tile = AllocatePool ((UINTN)W * H * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
-  if (Tile == NULL) {
+  if ((mModern.BarTileBuf != NULL) && (mModern.BarTileCap >= Pixels)) {
+    return mModern.BarTileBuf;
+  }
+
+  Buf = AllocatePool (Pixels * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
+  if (Buf == NULL) {
     return NULL;
   }
+
+  if (mModern.BarTileBuf != NULL) {
+    FreePool (mModern.BarTileBuf);
+  }
+
+  mModern.BarTileBuf = Buf;
+  mModern.BarTileCap = Pixels;
+  return Buf;
+}
+
+STATIC
+VOID
+CopyBgStrip (
+  OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Tile,
+  IN  UINT32                         X,
+  IN  UINT32                         Y,
+  IN  UINT32                         W,
+  IN  UINT32                         H
+  )
+{
+  UINT32  Row;
 
   if ((mModern.BgBuf != NULL) && (X + W <= mModern.BgW) && (Y + H <= mModern.BgH)) {
     for (Row = 0; Row < H; Row++) {
@@ -778,7 +806,29 @@ BeginTile (
       Tile[Idx] = mColBgBot;
     }
   }
+}
 
+STATIC
+EFI_GRAPHICS_OUTPUT_BLT_PIXEL *
+BeginTile (
+  IN UINT32  X,
+  IN UINT32  Y,
+  IN UINT32  W,
+  IN UINT32  H
+  )
+{
+  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Tile;
+
+  if ((W == 0U) || (H == 0U)) {
+    return NULL;
+  }
+
+  Tile = AllocatePool ((UINTN)W * H * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
+  if (Tile == NULL) {
+    return NULL;
+  }
+
+  CopyBgStrip (Tile, X, Y, W, H);
   return Tile;
 }
 
@@ -931,6 +981,138 @@ DrawSdfPill (
       EFI_GRAPHICS_OUTPUT_BLT_PIXEL  P;
 
       Sd     = SdfRoundedRect256 (X, Y, Rx, Ry, Rw, Rh, Radius);
+      CovOut = CoverageFromSdf (Sd);
+      if (CovOut == 0U) {
+        continue;
+      }
+
+      P = Tile[(UINTN)Y * TileW + (UINTN)X];
+      if (FillAlpha > 0U) {
+        A = (CovOut * FillAlpha + 127U) / 255U;
+        P = BlendPixel (P, FillColor, A);
+      }
+
+      if ((BorderAlpha > 0U) && (BorderWidth256 > 0)) {
+        CovIn = CoverageFromSdf (Sd + BorderWidth256);
+        if (CovOut > CovIn) {
+          A = ((CovOut - CovIn) * BorderAlpha + 127U) / 255U;
+          P = BlendPixel (P, BorderColor, A);
+        }
+      }
+
+      Tile[(UINTN)Y * TileW + (UINTN)X] = P;
+    }
+  }
+}
+
+STATIC
+INT32
+SdfRoundedRectFp256 (
+  IN INT32  Px,
+  IN INT32  Py,
+  IN INT32  Rx256,
+  IN INT32  Ry256,
+  IN INT32  Rw256,
+  IN INT32  Rh256,
+  IN INT32  Rad256
+  )
+{
+  INT32  Dx2;
+  INT32  Dy2;
+  INT32  Bx2;
+  INT32  By2;
+  INT32  Qx2;
+  INT32  Qy2;
+
+  if (Rad256 * 2 > Rw256) {
+    Rad256 = Rw256 / 2;
+  }
+
+  if (Rad256 * 2 > Rh256) {
+    Rad256 = Rh256 / 2;
+  }
+
+  Dx2 = (Px * 512 + 256) - (Rx256 * 2 + Rw256);
+  if (Dx2 < 0) {
+    Dx2 = -Dx2;
+  }
+
+  Dy2 = (Py * 512 + 256) - (Ry256 * 2 + Rh256);
+  if (Dy2 < 0) {
+    Dy2 = -Dy2;
+  }
+
+  Bx2 = Rw256 - Rad256 * 2;
+  By2 = Rh256 - Rad256 * 2;
+  Qx2 = Dx2 - Bx2;
+  Qy2 = Dy2 - By2;
+
+  if ((Qx2 > 0) && (Qy2 > 0)) {
+    UINT64  DistSq;
+    UINT32  Dist2;
+
+    DistSq = (UINT64)Qx2 * (UINT64)Qx2 + (UINT64)Qy2 * (UINT64)Qy2;
+    Dist2  = ISqrt64 (DistSq);
+    return (INT32)(Dist2 >> 1) - Rad256;
+  }
+
+  {
+    INT32  EdgeX2;
+    INT32  EdgeY2;
+    INT32  EdgeMax2;
+
+    EdgeX2   = Dx2 - Rw256;
+    EdgeY2   = Dy2 - Rh256;
+    EdgeMax2 = (EdgeX2 > EdgeY2) ? EdgeX2 : EdgeY2;
+    return (EdgeMax2 >= 0) ? (EdgeMax2 >> 1) : -((-EdgeMax2) >> 1);
+  }
+}
+
+STATIC
+VOID
+DrawSdfPillFp (
+  IN OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Tile,
+  IN     UINT32                         TileW,
+  IN     UINT32                         TileH,
+  IN     INT32                          Rx,
+  IN     INT32                          Ry,
+  IN     INT32                          Rw256,
+  IN     INT32                          Rh,
+  IN     INT32                          Rad256,
+  IN     EFI_GRAPHICS_OUTPUT_BLT_PIXEL  FillColor,
+  IN     UINT32                         FillAlpha,
+  IN     EFI_GRAPHICS_OUTPUT_BLT_PIXEL  BorderColor,
+  IN     UINT32                         BorderAlpha,
+  IN     INT32                          BorderWidth256
+  )
+{
+  INT32  RwCeil;
+  INT32  X0;
+  INT32  Y0;
+  INT32  X1;
+  INT32  Y1;
+  INT32  X;
+  INT32  Y;
+
+  if ((Rw256 <= 0) || (Rh <= 0)) {
+    return;
+  }
+
+  RwCeil = (Rw256 + 255) / 256;
+  X0     = MAX (0, Rx - 2);
+  Y0     = MAX (0, Ry - 2);
+  X1     = MIN ((INT32)TileW, Rx + RwCeil + 2);
+  Y1     = MIN ((INT32)TileH, Ry + Rh + 2);
+
+  for (Y = Y0; Y < Y1; Y++) {
+    for (X = X0; X < X1; X++) {
+      INT32                          Sd;
+      UINT32                         CovOut;
+      UINT32                         CovIn;
+      UINT32                         A;
+      EFI_GRAPHICS_OUTPUT_BLT_PIXEL  P;
+
+      Sd     = SdfRoundedRectFp256 (X, Y, Rx * 256, Ry * 256, Rw256, Rh * 256, Rad256);
       CovOut = CoverageFromSdf (Sd);
       if (CovOut == 0U) {
         continue;
@@ -1828,8 +2010,30 @@ ParseCountdownSeconds (
 }
 
 STATIC
+INT32
+ComputeProgressFill256 (
+  IN INT32  BarW,
+  IN INTN   RemainMs,
+  IN INTN   TotalMs
+  )
+{
+  UINT64  Num;
+
+  if ((BarW <= 0) || (RemainMs <= 0) || (TotalMs <= 0)) {
+    return 0;
+  }
+
+  if (RemainMs >= TotalMs) {
+    return BarW * 256;
+  }
+
+  Num = (UINT64)BarW * 256ULL * (UINT64)RemainMs + ((UINT64)TotalMs / 2ULL);
+  return (INT32)(Num / (UINT64)TotalMs);
+}
+
+STATIC
 VOID
-DrawProgressBar (
+DrawProgressBarFp (
   IN OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Tile,
   IN     UINT32                         TileW,
   IN     UINT32                         TileH,
@@ -1837,36 +2041,174 @@ DrawProgressBar (
   IN     INT32                          BarY,
   IN     INT32                          BarW,
   IN     INT32                          BarH,
-  IN     UINTN                          RemainSec,
-  IN     UINTN                          TotalSec
+  IN     INT32                          FillW256
   )
 {
-  INT32  FillW;
   INT32  Radius;
+  INT32  Radius256;
 
   if ((BarW <= 0) || (BarH <= 0)) {
     return;
   }
 
-  if (TotalSec == 0U) {
-    TotalSec = (RemainSec > 0U) ? RemainSec : 1U;
+  if (FillW256 < 0) {
+    FillW256 = 0;
+  } else if (FillW256 > BarW * 256) {
+    FillW256 = BarW * 256;
   }
 
-  if (RemainSec > TotalSec) {
-    RemainSec = TotalSec;
-  }
-
-  Radius = BarH / 2;
+  Radius    = BarH / 2;
+  Radius256 = BarH * 128;
   DrawSdfPill (Tile, TileW, TileH, BarX, BarY, BarW, BarH, Radius, mColTrack, 220U, mColBorderOff, 90U, 256);
 
-  FillW = (INT32)(((UINT64)BarW * (UINT64)RemainSec) / (UINT64)TotalSec);
-  if ((RemainSec > 0U) && (FillW < BarH)) {
-    FillW = BarH;
+  if (FillW256 > 0) {
+    DrawSdfPillFp (Tile, TileW, TileH, BarX, BarY, FillW256, BarH, Radius256, mColAccent, 255U, mColAccentHi, 110U, 256);
+  }
+}
+
+STATIC
+VOID
+BlitTopProgressBar (
+  IN UNIXNU_UI  *Ui,
+  IN INT32      FillW256,
+  IN BOOLEAN    DrawBar
+  )
+{
+  INT32                          BarW;
+  INT32                          BarH;
+  INT32                          BarX;
+  INT32                          BarY;
+  INT32                          Pad;
+  UINT32                         Sx;
+  UINT32                         Sy;
+  UINT32                         Sw;
+  UINT32                         Sh;
+  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Tile;
+
+  if ((Ui == NULL) || (Ui->Gop == NULL)) {
+    return;
   }
 
-  if (FillW > 0) {
-    DrawSdfPill (Tile, TileW, TileH, BarX, BarY, FillW, BarH, Radius, mColAccent, 255U, mColAccentHi, 110U, 256);
+  BarW = (INT32)ModernScale (340U);
+  BarH = (INT32)ModernScale (6U);
+  BarX = ((INT32)Ui->Width - BarW) / 2;
+  BarY = (INT32)mModern.ProgressY;
+  Pad  = 2;
+
+  Sx = (UINT32)MAX (0, BarX - Pad);
+  Sy = (UINT32)MAX (0, BarY - Pad);
+  Sw = MIN (Ui->Width - Sx, (UINT32)(BarW + Pad * 2));
+  Sh = MIN (Ui->Height - Sy, (UINT32)(BarH + Pad * 2));
+  if ((Sw == 0U) || (Sh == 0U)) {
+    return;
   }
+
+  Tile = GetBarTileBuf ((UINTN)Sw * Sh);
+  if (Tile == NULL) {
+    return;
+  }
+
+  CopyBgStrip (Tile, Sx, Sy, Sw, Sh);
+  if (DrawBar) {
+    DrawProgressBarFp (Tile, Sw, Sh, BarX - (INT32)Sx, BarY - (INT32)Sy, BarW, BarH, FillW256);
+  }
+
+  Ui->Gop->Blt (Ui->Gop, Tile, EfiBltBufferToVideo, 0, 0, Sx, Sy, Sw, Sh, 0);
+}
+
+STATIC
+VOID
+BlitCardProgressBar (
+  IN UNIXNU_UI  *Ui,
+  IN INT32      FillW256
+  )
+{
+  CONST MODERN_ENTRY_BOX         *Box;
+  INT32                          BarInset;
+  INT32                          BarW;
+  INT32                          BarH;
+  INT32                          BarX;
+  INT32                          BarY;
+  INT32                          Pad;
+  UINT32                         Sx;
+  UINT32                         Sy;
+  UINT32                         Sw;
+  UINT32                         Sh;
+  UINT32                         SurfAlpha;
+  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  SurfTop;
+  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  SurfBot;
+  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Tile;
+  UINT32                         Row;
+  UINT32                         Col;
+
+  if ((Ui == NULL) || (Ui->Gop == NULL) || !mModern.HeroDockMode ||
+      (mModern.DefaultIndex >= mModern.EntryCount) || (mModern.DefaultIndex >= MODERN_MAX_ENTRIES))
+  {
+    return;
+  }
+
+  Box = &mModern.Boxes[mModern.DefaultIndex];
+  if (!Box->IsHero || (Box->W == 0U) || (Box->H == 0U)) {
+    return;
+  }
+
+  BarInset = (INT32)ModernScale (64U);
+  BarH     = (INT32)ModernScale (6U);
+  BarW     = (INT32)Box->W - BarInset * 2;
+  BarX     = (INT32)Box->X + BarInset;
+  BarY     = (INT32)Box->Y + (INT32)Box->H - (INT32)ModernScale (48U);
+  Pad      = 2;
+  if (BarW <= 0) {
+    return;
+  }
+
+  Sx = (UINT32)MAX (0, BarX - Pad);
+  Sy = (UINT32)MAX (0, BarY - Pad);
+  Sw = MIN (Ui->Width - Sx, (UINT32)(BarW + Pad * 2));
+  Sh = MIN (Ui->Height - Sy, (UINT32)(BarH + Pad * 2));
+  if ((Sw == 0U) || (Sh == 0U)) {
+    return;
+  }
+
+  Tile = GetBarTileBuf ((UINTN)Sw * Sh);
+  if (Tile == NULL) {
+    return;
+  }
+
+  //
+  // Reconstruct the exact glass card interior pixels behind the progress bar
+  // (matches DrawGlassCard bit-for-bit without redrawing the full card).
+  //
+  CopyBgStrip (Tile, Sx, Sy, Sw, Sh);
+  SurfAlpha = Box->Selected ? 234U : 210U;
+  SurfBot   = Box->Selected ? mColCardOn : mColCardOff;
+  SurfTop   = Box->Selected ? mColCardOnTop : MODERN_PX (0x18, 0x20, 0x2E);
+
+  for (Row = 0; Row < Sh; Row++) {
+    INT32                          RelY;
+    UINT32                         GradT;
+    EFI_GRAPHICS_OUTPUT_BLT_PIXEL  RowSurf;
+
+    RelY = (INT32)(Sy + Row) - (INT32)Box->Y;
+    if (RelY <= 0) {
+      GradT = 0U;
+    } else if (RelY >= (INT32)Box->H) {
+      GradT = 256U;
+    } else {
+      GradT = (UINT32)((RelY * 256) / (INT32)Box->H);
+    }
+
+    RowSurf = LerpPixel (SurfTop, SurfBot, GradT);
+    for (Col = 0; Col < Sw; Col++) {
+      UINTN  Idx;
+
+      Idx       = (UINTN)Row * Sw + Col;
+      Tile[Idx] = BlendPixel (Tile[Idx], RowSurf, SurfAlpha);
+    }
+  }
+
+  DrawProgressBarFp (Tile, Sw, Sh, BarX - (INT32)Sx, BarY - (INT32)Sy, BarW, BarH, FillW256);
+  Ui->Gop->Blt (Ui->Gop, Tile, EfiBltBufferToVideo, 0, 0, Sx, Sy, Sw, Sh, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -2097,13 +2439,27 @@ RenderHeroCard (
   //   - Slim animated countdown progress bar on the default card during countdown
   //   - Subtle centered luminous accent pill on the active card when paused
   //
-  if (mModern.CountdownActive && (Index == Config->DefaultIndex) && (mModern.ActiveCountdownSec >= 0)) {
+  if (mModern.CountdownActive && (Index == Config->DefaultIndex) &&
+      (mModern.HasPreciseProgress || (mModern.ActiveCountdownSec >= 0)))
+  {
     INT32  BarInset;
     INT32  BarH;
+    INTN   RemainMs;
+    INTN   TotMs;
+    INT32  FillW256;
 
     BarInset = (INT32)ModernScale (64U);
     BarH     = (INT32)ModernScale (6U);
-    DrawProgressBar (
+    if (mModern.HasPreciseProgress) {
+      RemainMs = mModern.ProgressRemainingMs;
+      TotMs    = mModern.ProgressTotalMs;
+    } else {
+      RemainMs = mModern.ActiveCountdownSec * 1000;
+      TotMs    = (INTN)((mModern.TotalTimeoutSec > 0U) ? mModern.TotalTimeoutSec : 1U) * 1000;
+    }
+
+    FillW256 = ComputeProgressFill256 (Cw - BarInset * 2, RemainMs, TotMs);
+    DrawProgressBarFp (
       Tile,
       Tw,
       Th,
@@ -2111,9 +2467,9 @@ RenderHeroCard (
       Cy + Ch - (INT32)ModernScale (48U),
       Cw - BarInset * 2,
       BarH,
-      (UINTN)mModern.ActiveCountdownSec,
-      mModern.TotalTimeoutSec
+      FillW256
       );
+    mModern.LastCardFill256 = FillW256;
   } else if (Selected) {
     INT32  IndW;
     INT32  IndH;
@@ -2400,8 +2756,15 @@ UniXNUUiModernInit (
     FreePool (mModern.BgBuf);
   }
 
+  if (mModern.BarTileBuf != NULL) {
+    FreePool (mModern.BarTileBuf);
+  }
+
   ZeroMem (&mModern, sizeof (mModern));
-  mModern.ActiveCountdownSec = -1;
+  mModern.ActiveCountdownSec  = -1;
+  mModern.ProgressRemainingMs = -1;
+  mModern.LastTopFill256      = -1;
+  mModern.LastCardFill256     = -1;
 
   Sx = (UINT32)(((UINT64)Ui->Width  * 1000ULL) / 3048ULL);
   Sy = (UINT32)(((UINT64)Ui->Height * 1000ULL) / 2032ULL);
@@ -2445,13 +2808,18 @@ UniXNUUiModernDrawFrame (
   UINT32                         BrandH;
 
   Count = MIN (Config->EntryCount, (UINTN)MODERN_MAX_ENTRIES);
-  mModern.EntryCount         = Count;
-  mModern.DefaultIndex       = Config->DefaultIndex;
-  mModern.TotalTimeoutSec    = (Config->Timeout > 0) ? (UINTN)Config->Timeout : Config->FallbackTimeout;
-  mModern.ActiveCountdownSec = -1;
-  mModern.CountdownActive    = FALSE;
-  mModern.LastConfig         = Config;
-  Ui->VisibleRows            = Count;
+  mModern.EntryCount          = Count;
+  mModern.DefaultIndex        = Config->DefaultIndex;
+  mModern.TotalTimeoutSec     = (Config->Timeout > 0) ? (UINTN)Config->Timeout : Config->FallbackTimeout;
+  mModern.ActiveCountdownSec  = -1;
+  mModern.ProgressRemainingMs = -1;
+  mModern.ProgressTotalMs     = 0;
+  mModern.CountdownActive     = FALSE;
+  mModern.HasPreciseProgress  = FALSE;
+  mModern.LastTopFill256      = -1;
+  mModern.LastCardFill256     = -1;
+  mModern.LastConfig          = Config;
+  Ui->VisibleRows             = Count;
 
   //
   // Blit cached atmospheric or wallpaper background in one call.
@@ -2691,6 +3059,91 @@ UniXNUUiModernDrawEntry (
 }
 
 VOID
+UniXNUUiModernUpdateProgress (
+  IN UNIXNU_UI            *Ui,
+  IN CONST UNIXNU_CONFIG  *Config,
+  IN INTN                 RemainingMs,
+  IN INTN                 TotalMs
+  )
+{
+  BOOLEAN  WasActive;
+  INT32    TopFill256;
+
+  if ((Ui == NULL) || (Ui->Gop == NULL)) {
+    return;
+  }
+
+  if (Config != NULL) {
+    mModern.LastConfig = Config;
+  }
+
+  WasActive = mModern.CountdownActive;
+
+  //
+  // Pause / hide countdown progress bars (user took over or no timeout).
+  //
+  if ((RemainingMs < 0) || (TotalMs <= 0)) {
+    mModern.CountdownActive     = FALSE;
+    mModern.HasPreciseProgress  = FALSE;
+    mModern.ProgressRemainingMs = -1;
+    mModern.ProgressTotalMs     = 0;
+    mModern.ActiveCountdownSec  = -1;
+    mModern.LastTopFill256      = -1;
+    mModern.LastCardFill256     = -1;
+
+    if (WasActive) {
+      BlitTopProgressBar (Ui, 0, FALSE);
+      if (mModern.HeroDockMode &&
+          (mModern.LastConfig != NULL) &&
+          (mModern.DefaultIndex < mModern.EntryCount) &&
+          mModern.Boxes[mModern.DefaultIndex].IsHero)
+      {
+        RenderHeroCard (Ui, mModern.LastConfig, mModern.DefaultIndex, mModern.Boxes[mModern.DefaultIndex].Selected);
+      }
+    }
+
+    return;
+  }
+
+  if (RemainingMs > TotalMs) {
+    RemainingMs = TotalMs;
+  }
+
+  mModern.CountdownActive     = TRUE;
+  mModern.HasPreciseProgress  = TRUE;
+  mModern.ProgressRemainingMs = RemainingMs;
+  mModern.ProgressTotalMs     = TotalMs;
+  mModern.ActiveCountdownSec  = (RemainingMs + 999) / 1000;
+
+  TopFill256 = ComputeProgressFill256 ((INT32)ModernScale (340U), RemainingMs, TotalMs);
+  if (!WasActive || (TopFill256 != mModern.LastTopFill256)) {
+    BlitTopProgressBar (Ui, TopFill256, TRUE);
+    mModern.LastTopFill256 = TopFill256;
+  }
+
+  if (mModern.HeroDockMode &&
+      (mModern.DefaultIndex < mModern.EntryCount) &&
+      mModern.Boxes[mModern.DefaultIndex].IsHero)
+  {
+    INT32  CardBarW;
+    INT32  CardFill256;
+
+    CardBarW    = (INT32)mModern.Boxes[mModern.DefaultIndex].W - (INT32)ModernScale (64U) * 2;
+    CardFill256 = ComputeProgressFill256 (CardBarW, RemainingMs, TotalMs);
+    if (!WasActive) {
+      if (mModern.LastConfig != NULL) {
+        RenderHeroCard (Ui, mModern.LastConfig, mModern.DefaultIndex, mModern.Boxes[mModern.DefaultIndex].Selected);
+      }
+
+      mModern.LastCardFill256 = CardFill256;
+    } else if (CardFill256 != mModern.LastCardFill256) {
+      BlitCardProgressBar (Ui, CardFill256);
+      mModern.LastCardFill256 = CardFill256;
+    }
+  }
+}
+
+VOID
 UniXNUUiModernDrawStatus (
   IN UNIXNU_UI      *Ui,
   IN UINTN          Line,
@@ -2710,21 +3163,69 @@ UniXNUUiModernDrawStatus (
 
   if (Line == 0U) {
     UINTN    RemainSec;
+    BOOLEAN  IsCountdownText;
     BOOLEAN  WasActive;
     INTN     PrevSec;
     UINT32   BandH;
 
-    WasActive = mModern.CountdownActive;
-    PrevSec   = mModern.ActiveCountdownSec;
-    if (ParseCountdownSeconds (Text, &RemainSec)) {
-      mModern.CountdownActive    = TRUE;
+    WasActive       = mModern.CountdownActive;
+    PrevSec         = mModern.ActiveCountdownSec;
+    IsCountdownText = ParseCountdownSeconds (Text, &RemainSec);
+
+    //
+    // When millisecond-precise progress is actively driven by UpdateProgress,
+    // redraw ONLY the text strip above the top progress bar so integer-second
+    // flips never snap or flicker either progress bar.
+    //
+    if (IsCountdownText && mModern.HasPreciseProgress && mModern.CountdownActive) {
+      UINT32  TextBandH;
+
       mModern.ActiveCountdownSec = (INTN)RemainSec;
+      TextBandH                  = (mModern.ProgressY > mModern.StatusY + 2U)
+                                   ? (mModern.ProgressY - mModern.StatusY - 2U)
+                                   : ModernFontHeight (&mModernFontBody);
+      Tile = BeginTile (0U, mModern.StatusY, Ui->Width, TextBandH);
+      if (Tile != NULL) {
+        if (Text[0] != L'\0') {
+          Tw = MeasureModernText (&mModernFontBody, Text);
+          DrawModernText (
+            Tile,
+            Ui->Width,
+            TextBandH,
+            ((INT32)Ui->Width - (INT32)MIN (Tw, Ui->Width - ModernScale (160U))) / 2,
+            0,
+            &mModernFontBody,
+            Text,
+            mColTextSoft,
+            255U,
+            Ui->Width - ModernScale (160U)
+            );
+        }
+
+        CommitTile (Ui, Tile, 0U, mModern.StatusY, Ui->Width, TextBandH);
+      }
+
+      return;
+    }
+
+    if (IsCountdownText) {
+      mModern.CountdownActive     = TRUE;
+      mModern.HasPreciseProgress  = FALSE;
+      mModern.ActiveCountdownSec  = (INTN)RemainSec;
       if (RemainSec > mModern.TotalTimeoutSec) {
         mModern.TotalTimeoutSec = RemainSec;
       }
+
+      mModern.ProgressRemainingMs = (INTN)RemainSec * 1000;
+      mModern.ProgressTotalMs     = (INTN)((mModern.TotalTimeoutSec > 0U) ? mModern.TotalTimeoutSec : 1U) * 1000;
     } else {
-      mModern.CountdownActive    = FALSE;
-      mModern.ActiveCountdownSec = -1;
+      mModern.CountdownActive     = FALSE;
+      mModern.HasPreciseProgress  = FALSE;
+      mModern.ActiveCountdownSec  = -1;
+      mModern.ProgressRemainingMs = -1;
+      mModern.ProgressTotalMs     = 0;
+      mModern.LastTopFill256      = -1;
+      mModern.LastCardFill256     = -1;
     }
 
     BandH = mModern.StatusH;
@@ -2749,10 +3250,12 @@ UniXNUUiModernDrawStatus (
       if (mModern.CountdownActive && (mModern.ActiveCountdownSec >= 0)) {
         INT32  BarW;
         INT32  BarH;
+        INT32  FillW256;
 
-        BarW = (INT32)ModernScale (340U);
-        BarH = (INT32)ModernScale (6U);
-        DrawProgressBar (
+        BarW     = (INT32)ModernScale (340U);
+        BarH     = (INT32)ModernScale (6U);
+        FillW256 = ComputeProgressFill256 (BarW, mModern.ProgressRemainingMs, mModern.ProgressTotalMs);
+        DrawProgressBarFp (
           Tile,
           Ui->Width,
           BandH,
@@ -2760,9 +3263,9 @@ UniXNUUiModernDrawStatus (
           (INT32)(mModern.ProgressY - mModern.StatusY),
           BarW,
           BarH,
-          (UINTN)mModern.ActiveCountdownSec,
-          mModern.TotalTimeoutSec
+          FillW256
           );
+        mModern.LastTopFill256 = FillW256;
       }
 
       CommitTile (Ui, Tile, 0U, mModern.StatusY, Ui->Width, BandH);

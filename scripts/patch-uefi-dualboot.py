@@ -438,8 +438,10 @@ def main() -> int:
         "VOID\nUniXNUUiModernInit (\n  IN  UNIXNU_CONFIG  *Config,\n  OUT UNIXNU_UI      *Ui\n  );\n\n"
         "VOID\nUniXNUUiModernDrawFrame (\n  IN UNIXNU_UI      *Ui,\n  IN UNIXNU_CONFIG  *Config\n  );\n\n"
         "VOID\nUniXNUUiModernDrawEntry (\n  IN UNIXNU_UI      *Ui,\n  IN UNIXNU_CONFIG  *Config,\n  IN UINTN          Index,\n  IN BOOLEAN        Selected\n  );\n\n"
-        "VOID\nUniXNUUiModernDrawStatus (\n  IN UNIXNU_UI      *Ui,\n  IN UINTN          Line,\n  IN CONST CHAR16   *Text\n  );",
-        "Internal.h declare UniXNUUiModern* functions",
+        "VOID\nUniXNUUiModernDrawStatus (\n  IN UNIXNU_UI      *Ui,\n  IN UINTN          Line,\n  IN CONST CHAR16   *Text\n  );\n\n"
+        "VOID\nUniXNUUiModernUpdateProgress (\n  IN UNIXNU_UI            *Ui,\n  IN CONST UNIXNU_CONFIG  *Config,\n  IN INTN                 RemainingMs,\n  IN INTN                 TotalMs\n  );\n\n"
+        "VOID\nUniXNUUiUpdateProgress (\n  IN UNIXNU_UI            *Ui,\n  IN CONST UNIXNU_CONFIG  *Config,\n  IN INTN                 RemainingMs,\n  IN INTN                 TotalMs\n  );",
+        "Internal.h declare UniXNUUiModern* & UniXNUUiUpdateProgress functions",
     )
 
     replace_once(
@@ -526,6 +528,125 @@ def main() -> int:
         "    return;\n"
         "  }",
         "Ui.c dispatch UniXNUUiModernDrawStatus",
+    )
+    replace_once(
+        unilib / "Ui.c",
+        "  FillRect (Ui, 0, Y, Ui->Width, Ch, mBackground);\n"
+        "  DrawCentered (Ui, Y, Text, Ui->Scale, (Line == 0) ? mText : mDim);\n"
+        "}",
+        "  FillRect (Ui, 0, Y, Ui->Width, Ch, mBackground);\n"
+        "  DrawCentered (Ui, Y, Text, Ui->Scale, (Line == 0) ? mText : mDim);\n"
+        "}\n\n"
+        "VOID\n"
+        "UniXNUUiUpdateProgress (\n"
+        "  IN UNIXNU_UI            *Ui,\n"
+        "  IN CONST UNIXNU_CONFIG  *Config,\n"
+        "  IN INTN                 RemainingMs,\n"
+        "  IN INTN                 TotalMs\n"
+        "  )\n"
+        "{\n"
+        "  if ((Ui == NULL) || (Ui->Mode != UniXNUUiGraphics)) {\n"
+        "    return;\n"
+        "  }\n\n"
+        "  if (Ui->Theme == UniXNUThemeModern) {\n"
+        "    UniXNUUiModernUpdateProgress (Ui, Config, RemainingMs, TotalMs);\n"
+        "  }\n"
+        "}",
+        "Ui.c add UniXNUUiUpdateProgress",
+    )
+
+    replace_once(
+        unilib / "Menu.c",
+        "#define TICK_MS             100",
+        "#define TICK_MS             20",
+        "Menu.c raise timer refresh to 50 FPS (20 ms)",
+    )
+    replace_once(
+        unilib / "Menu.c",
+        "  INTN           RemainingMs;\n"
+        "  UINTN          RotateMs;",
+        "  INTN           RemainingMs;\n"
+        "  INTN           TotalMs;\n"
+        "  UINTN          RotateMs;",
+        "Menu.c add TotalMs",
+    )
+    replace_once(
+        unilib / "Menu.c",
+        "  RotateMs = Config->RotateSeconds * 1000;",
+        "  TotalMs  = (RemainingMs > 0) ? RemainingMs : 0;\n"
+        "  RotateMs = Config->RotateSeconds * 1000;",
+        "Menu.c capture TotalMs",
+    )
+    replace_once(
+        unilib / "Menu.c",
+        "  for ( ; ;) {\n"
+        "    INTN  Second = (RemainingMs < 0) ? -1 : (RemainingMs + 999) / 1000;\n\n"
+        "    if (Second != LastShownSecond) {\n"
+        "      DrawCountdown (Ui, Config, RemainingMs, HasInput);\n"
+        "      LastShownSecond = Second;\n"
+        "    }\n\n"
+        "    Status = gBS->WaitForEvent (EventCount, Events, &Signaled);\n"
+        "    if (EFI_ERROR (Status)) {\n"
+        "      break;\n"
+        "    }\n\n"
+        "    Previous = Selected;\n"
+        "    if (Signaled == 0) {\n"
+        "      if (RemainingMs > 0) {\n"
+        "        RemainingMs -= TICK_MS;\n"
+        "        if (RemainingMs <= 0) {\n"
+        "          UniXNULog (\"menu: timeout, booting default %u\", (UINT32)Config->DefaultIndex);\n"
+        "          Selected = Config->DefaultIndex;\n"
+        "          break;\n"
+        "        }\n"
+        "      }",
+        "  for ( ; ;) {\n"
+        "    INTN  Second = (RemainingMs < 0) ? -1 : (RemainingMs + 999) / 1000;\n\n"
+        "    if (!UserActive && (TotalMs > 0) && (RemainingMs >= 0)) {\n"
+        "      UniXNUUiUpdateProgress (Ui, Config, RemainingMs, TotalMs);\n"
+        "    }\n\n"
+        "    if (Second != LastShownSecond) {\n"
+        "      DrawCountdown (Ui, Config, RemainingMs, HasInput);\n"
+        "      LastShownSecond = Second;\n"
+        "    }\n\n"
+        "    Status = gBS->WaitForEvent (EventCount, Events, &Signaled);\n"
+        "    if (EFI_ERROR (Status)) {\n"
+        "      break;\n"
+        "    }\n\n"
+        "    Previous = Selected;\n"
+        "    if (Signaled == 0) {\n"
+        "      if (RemainingMs > 0) {\n"
+        "        RemainingMs -= TICK_MS;\n"
+        "        if (RemainingMs <= 0) {\n"
+        "          UniXNUUiUpdateProgress (Ui, Config, 0, TotalMs);\n"
+        "          UniXNULog (\"menu: timeout, booting default %u\", (UINT32)Config->DefaultIndex);\n"
+        "          Selected = Config->DefaultIndex;\n"
+        "          break;\n"
+        "        }\n"
+        "      }",
+        "Menu.c drive smooth UniXNUUiUpdateProgress every tick",
+    )
+    replace_once(
+        unilib / "Menu.c",
+        "      if (!UserActive) {\n"
+        "        //\n"
+        "        // The first key takes over: no more countdown or rotation, and the\n"
+        "        // highlight returns to the default before the key applies.\n"
+        "        //\n"
+        "        UserActive  = TRUE;\n"
+        "        RemainingMs = -1;\n"
+        "        Selected    = Config->DefaultIndex;\n"
+        "      }",
+        "      if (!UserActive) {\n"
+        "        //\n"
+        "        // The first key takes over: no more countdown or rotation, and the\n"
+        "        // highlight returns to the default before the key applies.\n"
+        "        //\n"
+        "        UserActive  = TRUE;\n"
+        "        RemainingMs = -1;\n"
+        "        Selected    = Config->DefaultIndex;\n"
+        "        UniXNUUiUpdateProgress (Ui, Config, -1, 0);\n"
+        "      }",
+        "Menu.c hide progress bar on user takeover",
     )
 
     replace_once(

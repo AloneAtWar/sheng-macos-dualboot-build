@@ -235,5 +235,6 @@ VOID UniXNUUiModernInit (IN UNIXNU_CONFIG *Config, OUT UNIXNU_UI *Ui);
 VOID UniXNUUiModernDrawFrame (IN UNIXNU_UI *Ui, IN UNIXNU_CONFIG *Config);
 VOID UniXNUUiModernDrawEntry (IN UNIXNU_UI *Ui, IN UNIXNU_CONFIG *Config, IN UINTN Index, IN BOOLEAN Selected);
 VOID UniXNUUiModernDrawStatus (IN UNIXNU_UI *Ui, IN UINTN Line, IN CONST CHAR16 *Text);
+VOID UniXNUUiModernUpdateProgress (IN UNIXNU_UI *Ui, IN CONST UNIXNU_CONFIG *Config, IN INTN RemainingMs, IN INTN TotalMs);
 
 #endif
