@@ -221,8 +221,8 @@ SetupStandardConfig (
 }
 
 //
-// Measure horizontal accent fill span (in integer pixels) and total blue-accent
-// intensity along the centerline of a progress bar directly from the framebuffer.
+// Measure centered horizontal accent fill span [FirstX..LastX], active width,
+// and total blue-accent intensity along the centerline of a progress bar.
 //
 static void
 MeasureBarPixels (
@@ -231,28 +231,35 @@ MeasureBarPixels (
   IN  UINT32  BarW,
   IN  UINT32  BarH,
   OUT UINT32  *ActiveWidthOut,
+  OUT UINT32  *FirstXOut,
+  OUT UINT32  *LastXOut,
   OUT UINT64  *BlueSumOut
   )
 {
   UINT32  MidY;
   UINT32  X;
-  UINT32  Width;
+  UINT32  FirstX;
+  UINT32  LastX;
+  UINT32  Count;
   UINT64  Sum;
 
-  MidY  = BarY + BarH / 2U;
-  Width = 0U;
-  Sum   = 0ULL;
+  MidY   = BarY + BarH / 2U;
+  FirstX = BarW;
+  LastX  = 0U;
+  Count  = 0U;
+  Sum    = 0ULL;
   for (X = 0U; X < BarW; X++) {
     EFI_GRAPHICS_OUTPUT_BLT_PIXEL  P;
     INT32                          ExcessB;
 
     P = gFb[(UINTN)MidY * FB_W + (BarX + X)];
-    //
-    // Active accent fill is luminous sky-blue (#5A9BFF, Blue~255, Green~155);
-    // empty track is dark slate (#1D283A, Blue~58, Green~40).
-    //
     if (P.Blue >= 150U) {
-      Width = X + 1U;
+      if (Count == 0U) {
+        FirstX = X;
+      }
+
+      LastX = X;
+      Count++;
     }
 
     ExcessB = (INT32)P.Blue - 70;
@@ -261,8 +268,16 @@ MeasureBarPixels (
     }
   }
 
-  *ActiveWidthOut = Width;
-  *BlueSumOut     = Sum;
+  *ActiveWidthOut = (Count > 0U) ? (LastX - FirstX + 1U) : 0U;
+  if (FirstXOut != NULL) {
+    *FirstXOut = FirstX;
+  }
+
+  if (LastXOut != NULL) {
+    *LastXOut = LastX;
+  }
+
+  *BlueSumOut = Sum;
 }
 
 static int
@@ -300,11 +315,17 @@ RunSmoothProgressUnitTest (
   UINT64                        LastCardSum;
   UINT32                        SampleTopW[6];
   UINT32                        SampleCardW[6];
+  UINT32                        SampleTopL[6];
+  UINT32                        SampleTopR[6];
+  UINT32                        SampleCardL[6];
+  UINT32                        SampleCardR[6];
   UINT32                        BndTopW[3];
   UINT32                        BndCardW[3];
   UINT32                        PausedTopW;
   UINT64                        PausedTopSum;
   UINT32                        PausedCardW;
+  UINT32                        PausedCardL;
+  UINT32                        PausedCardR;
   UINT64                        PausedCardSum;
   UINT32                        MaxPausedTopBgDiff;
   UINTN                         TickMaxBltPixels;
@@ -352,13 +373,21 @@ RunSmoothProgressUnitTest (
   SnapMid              = NULL;
   ZeroMem (SampleTopW, sizeof (SampleTopW));
   ZeroMem (SampleCardW, sizeof (SampleCardW));
+  ZeroMem (SampleTopL, sizeof (SampleTopL));
+  ZeroMem (SampleTopR, sizeof (SampleTopR));
+  ZeroMem (SampleCardL, sizeof (SampleCardL));
+  ZeroMem (SampleCardR, sizeof (SampleCardR));
   ZeroMem (BndTopW, sizeof (BndTopW));
   ZeroMem (BndCardW, sizeof (BndCardW));
 
   for (RemainingMs = TotalMs; RemainingMs >= 0; RemainingMs -= 20) {
     INTN    Second;
     UINT32  Tw;
+    UINT32  Tl;
+    UINT32  Tr;
     UINT32  Cw;
+    UINT32  Cl;
+    UINT32  Cr;
     UINT64  Ts;
     UINT64  Cs;
     BOOLEAN IsSecondFlip;
@@ -389,8 +418,21 @@ RunSmoothProgressUnitTest (
       }
     }
 
-    MeasureBarPixels (TopBarX, TopBarY, TopBarW, TopBarH, &Tw, &Ts);
-    MeasureBarPixels (CardBarX, CardBarY, CardBarW, CardBarH, &Cw, &Cs);
+    MeasureBarPixels (TopBarX, TopBarY, TopBarW, TopBarH, &Tw, &Tl, &Tr, &Ts);
+    MeasureBarPixels (CardBarX, CardBarY, CardBarW, CardBarH, &Cw, &Cl, &Cr, &Cs);
+
+    //
+    // Verify exact left-right mirror symmetry around the bar center on every tick!
+    //
+    if ((Tw > 0U) && (Tl != (TopBarW - 1U - Tr))) {
+      fprintf (stderr, "FAIL: top bar asymmetric at %lldms: L=%u R=%u (barW=%u)\n", (long long)RemainingMs, Tl, Tr, TopBarW);
+      return 1;
+    }
+
+    if ((Cw > 0U) && (Cl != (CardBarW - 1U - Cr))) {
+      fprintf (stderr, "FAIL: card bar asymmetric at %lldms: L=%u R=%u (barW=%u)\n", (long long)RemainingMs, Cl, Cr, CardBarW);
+      return 1;
+    }
 
     if ((Tw > PrevTopW) || (Cw > PrevCardW) || (Ts > PrevTopSum) || (Cs > PrevCardSum)) {
       fprintf (
@@ -435,23 +477,23 @@ RunSmoothProgressUnitTest (
     }
 
     if (RemainingMs == 8000) {
-      SampleTopW[0]  = Tw;
-      SampleCardW[0] = Cw;
+      SampleTopW[0]  = Tw; SampleTopL[0] = Tl; SampleTopR[0] = Tr;
+      SampleCardW[0] = Cw; SampleCardL[0] = Cl; SampleCardR[0] = Cr;
     } else if (RemainingMs == 6420) {
-      SampleTopW[1]  = Tw;
-      SampleCardW[1] = Cw;
+      SampleTopW[1]  = Tw; SampleTopL[1] = Tl; SampleTopR[1] = Tr;
+      SampleCardW[1] = Cw; SampleCardL[1] = Cl; SampleCardR[1] = Cr;
     } else if (RemainingMs == 4160) {
-      SampleTopW[2]  = Tw;
-      SampleCardW[2] = Cw;
+      SampleTopW[2]  = Tw; SampleTopL[2] = Tl; SampleTopR[2] = Tr;
+      SampleCardW[2] = Cw; SampleCardL[2] = Cl; SampleCardR[2] = Cr;
     } else if (RemainingMs == 1260) {
-      SampleTopW[3]  = Tw;
-      SampleCardW[3] = Cw;
+      SampleTopW[3]  = Tw; SampleTopL[3] = Tl; SampleTopR[3] = Tr;
+      SampleCardW[3] = Cw; SampleCardL[3] = Cl; SampleCardR[3] = Cr;
     } else if (RemainingMs == 200) {
-      SampleTopW[4]  = Tw;
-      SampleCardW[4] = Cw;
+      SampleTopW[4]  = Tw; SampleTopL[4] = Tl; SampleTopR[4] = Tr;
+      SampleCardW[4] = Cw; SampleCardL[4] = Cl; SampleCardR[4] = Cr;
     } else if (RemainingMs == 0) {
-      SampleTopW[5]  = Tw;
-      SampleCardW[5] = Cw;
+      SampleTopW[5]  = Tw; SampleTopL[5] = Tl; SampleTopR[5] = Tr;
+      SampleCardW[5] = Cw; SampleCardL[5] = Cl; SampleCardR[5] = Cr;
     }
 
     if (RemainingMs == 7020) {
@@ -471,8 +513,8 @@ RunSmoothProgressUnitTest (
   // verify bit-for-bit card interior backdrop consistency vs full RenderHeroCard.
   //
   UniXNUUiModernUpdateProgress (&Ui, &Config, 4150, 8000);
-  MeasureBarPixels (TopBarX, TopBarY, TopBarW, TopBarH, &SampleTopW[2], &LastTopSum);
-  MeasureBarPixels (CardBarX, CardBarY, CardBarW, CardBarH, &SampleCardW[2], &LastCardSum);
+  MeasureBarPixels (TopBarX, TopBarY, TopBarW, TopBarH, &SampleTopW[2], &SampleTopL[2], &SampleTopR[2], &LastTopSum);
+  MeasureBarPixels (CardBarX, CardBarY, CardBarW, CardBarH, &SampleCardW[2], &SampleCardL[2], &SampleCardR[2], &LastCardSum);
 
   SnapMid = (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)malloc ((size_t)FB_W * FB_H * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
   if (SnapMid == NULL) {
@@ -503,16 +545,16 @@ RunSmoothProgressUnitTest (
   free (SnapMid);
 
   UniXNUUiModernUpdateProgress (&Ui, &Config, 1250, 8000);
-  MeasureBarPixels (TopBarX, TopBarY, TopBarW, TopBarH, &SampleTopW[3], &LastTopSum);
-  MeasureBarPixels (CardBarX, CardBarY, CardBarW, CardBarH, &SampleCardW[3], &LastCardSum);
+  MeasureBarPixels (TopBarX, TopBarY, TopBarW, TopBarH, &SampleTopW[3], &SampleTopL[3], &SampleTopR[3], &LastTopSum);
+  MeasureBarPixels (CardBarX, CardBarY, CardBarW, CardBarH, &SampleCardW[3], &SampleCardL[3], &SampleCardR[3], &LastCardSum);
 
   //
   // Verify user takeover pause cleanly clears top bar and swaps card bar for paused pill.
   //
   UniXNUUiModernUpdateProgress (&Ui, &Config, -1, 0);
   UniXNUUiModernDrawStatus (&Ui, 0, StatusPaused);
-  MeasureBarPixels (TopBarX, TopBarY, TopBarW, TopBarH, &PausedTopW, &PausedTopSum);
-  MeasureBarPixels (CardBarX, CardBarY, CardBarW, CardBarH, &PausedCardW, &PausedCardSum);
+  MeasureBarPixels (TopBarX, TopBarY, TopBarW, TopBarH, &PausedTopW, NULL, NULL, &PausedTopSum);
+  MeasureBarPixels (CardBarX, CardBarY, CardBarW, CardBarH, &PausedCardW, &PausedCardL, &PausedCardR, &PausedCardSum);
 
   MaxPausedTopBgDiff = 0U;
   {
@@ -535,33 +577,31 @@ RunSmoothProgressUnitTest (
   }
 
   printf (
-    "[TEST] Smooth 50 FPS countdown verified:\n"
+    "[TEST] Smooth 50 FPS center-converging countdown verified:\n"
     "       Distinct widths: top=%u px (%u subpixel), card=%u px (%u subpixel)\n"
     "       Samples (8000/6420/4150/1250/200/0 ms):\n"
-    "         top  = %u / %u / %u / %u / %u / %u px (barW=%u)\n"
-    "         card = %u / %u / %u / %u / %u / %u px (barW=%u)\n"
+    "         top  w=%u[%u..%u] / %u[%u..%u] / %u[%u..%u] / %u[%u..%u] / %u[%u..%u] / %u (barW=%u)\n"
+    "         card w=%u[%u..%u] / %u[%u..%u] / %u[%u..%u] / %u[%u..%u] / %u[%u..%u] / %u (barW=%u)\n"
     "       Boundary 7020->7000->6980 ms: top=%u->%u->%u px, card=%u->%u->%u px\n"
     "       Dirty-rect Blt max pixels: per-tick=%u, on-second-flip=%u (full card=%u)\n"
     "       Card bar strip vs full RenderHeroCard max channel diff: %u\n"
-    "       Paused state: topW=%u, topBarVsBgMaxDiff=%u, cardPausedIndicatorEnd=%u\n",
+    "       Paused state: topW=%u, topBarVsBgMaxDiff=%u, cardPausedPill=%u[%u..%u]\n",
     DistinctTopW,
     DistinctTopSub,
     DistinctCardW,
     DistinctCardSub,
-    SampleTopW[0],
-    SampleTopW[1],
-    SampleTopW[2],
-    SampleTopW[3],
-    SampleTopW[4],
-    SampleTopW[5],
-    TopBarW,
-    SampleCardW[0],
-    SampleCardW[1],
-    SampleCardW[2],
-    SampleCardW[3],
-    SampleCardW[4],
-    SampleCardW[5],
-    CardBarW,
+    SampleTopW[0], SampleTopL[0], SampleTopR[0],
+    SampleTopW[1], SampleTopL[1], SampleTopR[1],
+    SampleTopW[2], SampleTopL[2], SampleTopR[2],
+    SampleTopW[3], SampleTopL[3], SampleTopR[3],
+    SampleTopW[4], SampleTopL[4], SampleTopR[4],
+    SampleTopW[5], TopBarW,
+    SampleCardW[0], SampleCardL[0], SampleCardR[0],
+    SampleCardW[1], SampleCardL[1], SampleCardR[1],
+    SampleCardW[2], SampleCardL[2], SampleCardR[2],
+    SampleCardW[3], SampleCardL[3], SampleCardR[3],
+    SampleCardW[4], SampleCardL[4], SampleCardR[4],
+    SampleCardW[5], CardBarW,
     BndTopW[0],
     BndTopW[1],
     BndTopW[2],
@@ -574,11 +614,31 @@ RunSmoothProgressUnitTest (
     MaxBackdropDiff,
     PausedTopW,
     MaxPausedTopBgDiff,
-    PausedCardW
+    PausedCardW,
+    PausedCardL,
+    PausedCardR
     );
 
   if ((DistinctTopW <= 100U) || (DistinctCardW <= 100U)) {
     fprintf (stderr, "FAIL: expected >100 distinct bar widths, got top=%u card=%u\n", DistinctTopW, DistinctCardW);
+    return 1;
+  }
+
+  if (!((SampleTopL[0] < SampleTopL[1]) && (SampleTopL[1] < SampleTopL[2]) &&
+        (SampleTopL[2] < SampleTopL[3]) && (SampleTopL[3] < SampleTopL[4]) &&
+        (SampleTopR[0] > SampleTopR[1]) && (SampleTopR[1] > SampleTopR[2]) &&
+        (SampleTopR[2] > SampleTopR[3]) && (SampleTopR[3] > SampleTopR[4])))
+  {
+    fprintf (stderr, "FAIL: top bar did not shrink symmetrically inward toward center\n");
+    return 1;
+  }
+
+  if (!((SampleCardL[0] < SampleCardL[1]) && (SampleCardL[1] < SampleCardL[2]) &&
+        (SampleCardL[2] < SampleCardL[3]) && (SampleCardL[3] < SampleCardL[4]) &&
+        (SampleCardR[0] > SampleCardR[1]) && (SampleCardR[1] > SampleCardR[2]) &&
+        (SampleCardR[2] > SampleCardR[3]) && (SampleCardR[3] > SampleCardR[4])))
+  {
+    fprintf (stderr, "FAIL: card bar did not shrink symmetrically inward toward center\n");
     return 1;
   }
 
@@ -626,8 +686,8 @@ RunSmoothProgressUnitTest (
     return 1;
   }
 
-  if ((PausedCardW == 0U) || (PausedCardW >= CardBarW - 100U)) {
-    fprintf (stderr, "FAIL: paused state card indicator unexpected (end=%u)\n", PausedCardW);
+  if ((PausedCardW == 0U) || (PausedCardW >= 120U) || (PausedCardL != (CardBarW - 1U - PausedCardR))) {
+    fprintf (stderr, "FAIL: paused state card indicator unexpected (w=%u [%u..%u])\n", PausedCardW, PausedCardL, PausedCardR);
     return 1;
   }
 
@@ -714,6 +774,13 @@ main (
 
   snprintf (PathBuf, sizeof (PathBuf), "%s/preview-modern-wallpaper.ppm", OutDir);
   RenderScenario (PathBuf, WallpaperBmp, 0, 8000, 8000, StatusCountdown);
+
+  {
+    static CHAR16  StatusMid[] = L"Booting HyperOS 3 in 5 s";
+
+    snprintf (PathBuf, sizeof (PathBuf), "%s/preview-modern-mid-countdown.ppm", OutDir);
+    RenderScenario (PathBuf, NULL, 0, 4150, 8000, StatusMid);
+  }
 
   free (gFb);
   return 0;

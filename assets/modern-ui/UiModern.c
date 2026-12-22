@@ -1007,11 +1007,11 @@ DrawSdfPill (
 
 STATIC
 INT32
-SdfRoundedRectFp256 (
+SdfRoundedRectCenteredFp256 (
   IN INT32  Px,
   IN INT32  Py,
-  IN INT32  Rx256,
-  IN INT32  Ry256,
+  IN INT32  Cx2,
+  IN INT32  Cy2,
   IN INT32  Rw256,
   IN INT32  Rh256,
   IN INT32  Rad256
@@ -1032,12 +1032,12 @@ SdfRoundedRectFp256 (
     Rad256 = Rh256 / 2;
   }
 
-  Dx2 = (Px * 512 + 256) - (Rx256 * 2 + Rw256);
+  Dx2 = (Px * 512 + 256) - Cx2;
   if (Dx2 < 0) {
     Dx2 = -Dx2;
   }
 
-  Dy2 = (Py * 512 + 256) - (Ry256 * 2 + Rh256);
+  Dy2 = (Py * 512 + 256) - Cy2;
   if (Dy2 < 0) {
     Dy2 = -Dy2;
   }
@@ -1070,13 +1070,14 @@ SdfRoundedRectFp256 (
 
 STATIC
 VOID
-DrawSdfPillFp (
+DrawSdfPillCenteredFp (
   IN OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Tile,
   IN     UINT32                         TileW,
   IN     UINT32                         TileH,
-  IN     INT32                          Rx,
-  IN     INT32                          Ry,
-  IN     INT32                          Rw256,
+  IN     INT32                          TrackX,
+  IN     INT32                          TrackY,
+  IN     INT32                          TrackW,
+  IN     INT32                          FillW256,
   IN     INT32                          Rh,
   IN     INT32                          Rad256,
   IN     EFI_GRAPHICS_OUTPUT_BLT_PIXEL  FillColor,
@@ -1086,7 +1087,10 @@ DrawSdfPillFp (
   IN     INT32                          BorderWidth256
   )
 {
-  INT32  RwCeil;
+  INT32  Cx2;
+  INT32  Cy2;
+  INT32  Left256;
+  INT32  Right256;
   INT32  X0;
   INT32  Y0;
   INT32  X1;
@@ -1094,15 +1098,18 @@ DrawSdfPillFp (
   INT32  X;
   INT32  Y;
 
-  if ((Rw256 <= 0) || (Rh <= 0)) {
+  if ((FillW256 <= 0) || (Rh <= 0)) {
     return;
   }
 
-  RwCeil = (Rw256 + 255) / 256;
-  X0     = MAX (0, Rx - 2);
-  Y0     = MAX (0, Ry - 2);
-  X1     = MIN ((INT32)TileW, Rx + RwCeil + 2);
-  Y1     = MIN ((INT32)TileH, Ry + Rh + 2);
+  Cx2      = TrackX * 512 + TrackW * 256;
+  Cy2      = TrackY * 512 + Rh * 256;
+  Left256  = (Cx2 - FillW256) / 2;
+  Right256 = (Cx2 + FillW256) / 2;
+  X0       = MAX (0, (Left256 / 256) - 2);
+  Y0       = MAX (0, TrackY - 2);
+  X1       = MIN ((INT32)TileW, ((Right256 + 255) / 256) + 2);
+  Y1       = MIN ((INT32)TileH, TrackY + Rh + 2);
 
   for (Y = Y0; Y < Y1; Y++) {
     for (X = X0; X < X1; X++) {
@@ -1112,7 +1119,7 @@ DrawSdfPillFp (
       UINT32                         A;
       EFI_GRAPHICS_OUTPUT_BLT_PIXEL  P;
 
-      Sd     = SdfRoundedRectFp256 (X, Y, Rx * 256, Ry * 256, Rw256, Rh * 256, Rad256);
+      Sd     = SdfRoundedRectCenteredFp256 (X, Y, Cx2, Cy2, FillW256, Rh * 256, Rad256);
       CovOut = CoverageFromSdf (Sd);
       if (CovOut == 0U) {
         continue;
@@ -2062,7 +2069,7 @@ DrawProgressBarFp (
   DrawSdfPill (Tile, TileW, TileH, BarX, BarY, BarW, BarH, Radius, mColTrack, 220U, mColBorderOff, 90U, 256);
 
   if (FillW256 > 0) {
-    DrawSdfPillFp (Tile, TileW, TileH, BarX, BarY, FillW256, BarH, Radius256, mColAccent, 255U, mColAccentHi, 110U, 256);
+    DrawSdfPillCenteredFp (Tile, TileW, TileH, BarX, BarY, BarW, FillW256, BarH, Radius256, mColAccent, 255U, mColAccentHi, 110U, 256);
   }
 }
 
