@@ -412,6 +412,155 @@ def main() -> int:
         "Boot.c wire UniXNUActionAndroid & UniXNUActionFastboot",
     )
 
+    # 6. Install custom modern UEFI boot menu theme (theme = "modern") & Left/Right navigation
+    modern_src = Path(__file__).resolve().parents[1] / "assets" / "modern-ui"
+    for fname in ("UiModern.c", "UiModernFont.h", "UiModernIcons.h"):
+        shutil.copyfile(modern_src / fname, unilib / fname)
+        print(f"[OK]   Copied {fname} -> {unilib / fname}")
+
+    replace_once(
+        unilib / "UniXNULib.inf",
+        "  Ui.c\n  UiOcLike.c\n  Volume.c",
+        "  Ui.c\n  UiModern.c\n  UiOcLike.c\n  Volume.c",
+        "UniXNULib.inf add UiModern.c",
+    )
+
+    replace_once(
+        unilib / "Internal.h",
+        "typedef enum {\n  UniXNUThemeDefault,\n  UniXNUThemeOcLike\n} UNIXNU_THEME;",
+        "typedef enum {\n  UniXNUThemeDefault,\n  UniXNUThemeOcLike,\n  UniXNUThemeModern\n} UNIXNU_THEME;",
+        "Internal.h add UniXNUThemeModern",
+    )
+    replace_once(
+        unilib / "Internal.h",
+        "VOID\nUniXNUUiOcLikeDrawStatus (\n  IN UNIXNU_UI      *Ui,\n  IN UINTN          Line,\n  IN CONST CHAR16   *Text\n  );",
+        "VOID\nUniXNUUiOcLikeDrawStatus (\n  IN UNIXNU_UI      *Ui,\n  IN UINTN          Line,\n  IN CONST CHAR16   *Text\n  );\n\n"
+        "VOID\nUniXNUUiModernInit (\n  IN  UNIXNU_CONFIG  *Config,\n  OUT UNIXNU_UI      *Ui\n  );\n\n"
+        "VOID\nUniXNUUiModernDrawFrame (\n  IN UNIXNU_UI      *Ui,\n  IN UNIXNU_CONFIG  *Config\n  );\n\n"
+        "VOID\nUniXNUUiModernDrawEntry (\n  IN UNIXNU_UI      *Ui,\n  IN UNIXNU_CONFIG  *Config,\n  IN UINTN          Index,\n  IN BOOLEAN        Selected\n  );\n\n"
+        "VOID\nUniXNUUiModernDrawStatus (\n  IN UNIXNU_UI      *Ui,\n  IN UINTN          Line,\n  IN CONST CHAR16   *Text\n  );",
+        "Internal.h declare UniXNUUiModern* functions",
+    )
+
+    replace_once(
+        unilib / "Config.c",
+        '  } else if (AsciiStriCmp (Theme, "oc-like") == 0) {\n'
+        '    Config->Theme = UniXNUThemeOcLike;\n'
+        '  } else {\n'
+        '    Config->Theme = UniXNUThemeDefault;\n'
+        '    ConfigError (Config, "[ui] theme \'%a\' is not default or oc-like", Theme);\n'
+        '  }',
+        '  } else if (AsciiStriCmp (Theme, "oc-like") == 0) {\n'
+        '    Config->Theme = UniXNUThemeOcLike;\n'
+        '  } else if (AsciiStriCmp (Theme, "modern") == 0) {\n'
+        '    Config->Theme = UniXNUThemeModern;\n'
+        '  } else {\n'
+        '    Config->Theme = UniXNUThemeDefault;\n'
+        '    ConfigError (Config, "[ui] theme \'%a\' is not default, oc-like or modern", Theme);\n'
+        '  }',
+        "Config.c parse theme = modern",
+    )
+
+    replace_once(
+        unilib / "Ui.c",
+        "      if (Ui->Theme == UniXNUThemeOcLike) {\n"
+        "        UniXNUUiOcLikeInit (Config, Ui);\n"
+        "      } else if (Ui->Portrait) {",
+        "      if (Ui->Theme == UniXNUThemeModern) {\n"
+        "        UniXNUUiModernInit (Config, Ui);\n"
+        "      } else if (Ui->Theme == UniXNUThemeOcLike) {\n"
+        "        UniXNUUiOcLikeInit (Config, Ui);\n"
+        "      } else if (Ui->Portrait) {",
+        "Ui.c dispatch UniXNUUiModernInit",
+    )
+    replace_once(
+        unilib / "Ui.c",
+        '      (Ui->Theme == UniXNUThemeOcLike) ? "oc-like" : "default"',
+        '      (Ui->Theme == UniXNUThemeModern) ? "modern" : ((Ui->Theme == UniXNUThemeOcLike) ? "oc-like" : "default")',
+        "Ui.c log modern theme name",
+    )
+    replace_once(
+        unilib / "Ui.c",
+        "  if (Ui->Theme == UniXNUThemeOcLike) {\n"
+        "    UniXNUUiOcLikeDrawFrame (Ui, Config);\n"
+        "    return;\n"
+        "  }",
+        "  if (Ui->Theme == UniXNUThemeModern) {\n"
+        "    UniXNUUiModernDrawFrame (Ui, Config);\n"
+        "    return;\n"
+        "  }\n\n"
+        "  if (Ui->Theme == UniXNUThemeOcLike) {\n"
+        "    UniXNUUiOcLikeDrawFrame (Ui, Config);\n"
+        "    return;\n"
+        "  }",
+        "Ui.c dispatch UniXNUUiModernDrawFrame",
+    )
+    replace_once(
+        unilib / "Ui.c",
+        "  if (Ui->Theme == UniXNUThemeOcLike) {\n"
+        "    UniXNUUiOcLikeDrawEntry (Ui, Config, Index, Selected);\n"
+        "    return;\n"
+        "  }",
+        "  if (Ui->Theme == UniXNUThemeModern) {\n"
+        "    UniXNUUiModernDrawEntry (Ui, Config, Index, Selected);\n"
+        "    return;\n"
+        "  }\n\n"
+        "  if (Ui->Theme == UniXNUThemeOcLike) {\n"
+        "    UniXNUUiOcLikeDrawEntry (Ui, Config, Index, Selected);\n"
+        "    return;\n"
+        "  }",
+        "Ui.c dispatch UniXNUUiModernDrawEntry",
+    )
+    replace_once(
+        unilib / "Ui.c",
+        "  if (Ui->Theme == UniXNUThemeOcLike) {\n"
+        "    UniXNUUiOcLikeDrawStatus (Ui, Line, Text);\n"
+        "    return;\n"
+        "  }",
+        "  if (Ui->Theme == UniXNUThemeModern) {\n"
+        "    UniXNUUiModernDrawStatus (Ui, Line, Text);\n"
+        "    return;\n"
+        "  }\n\n"
+        "  if (Ui->Theme == UniXNUThemeOcLike) {\n"
+        "    UniXNUUiOcLikeDrawStatus (Ui, Line, Text);\n"
+        "    return;\n"
+        "  }",
+        "Ui.c dispatch UniXNUUiModernDrawStatus",
+    )
+
+    replace_once(
+        unilib / "Menu.c",
+        "      if ((Key.ScanCode == SCAN_UP) || (Key.UnicodeChar == L'k')) {\n"
+        "        Selected = (Selected + Count - 1) % Count;\n"
+        "      } else if ((Key.ScanCode == SCAN_DOWN) || (Key.UnicodeChar == L'j')) {\n"
+        "        Selected = (Selected + 1) % Count;\n"
+        "      } else if (Key.ScanCode == SCAN_HOME) {\n"
+        "        Selected = 0;\n"
+        "      } else if (Key.ScanCode == SCAN_END) {\n"
+        "        Selected = Count - 1;\n"
+        "      } else if ((Key.UnicodeChar >= L'1') && (Key.UnicodeChar <= L'9') && ((UINTN)(Key.UnicodeChar - L'1') < Count)) {\n"
+        "        Selected = Key.UnicodeChar - L'1';\n"
+        "        UniXNULog (\"menu: key %c, booting %u\", Key.UnicodeChar, (UINT32)Selected);\n"
+        "        break;\n"
+        "      } else if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||\n"
+        "                 (Key.UnicodeChar == L' ') || (Key.ScanCode == SCAN_RIGHT) || (Key.ScanCode == SCAN_SUSPEND))",
+        "      if ((Key.ScanCode == SCAN_UP) || (Key.ScanCode == SCAN_LEFT) || (Key.UnicodeChar == L'k')) {\n"
+        "        Selected = (Selected + Count - 1) % Count;\n"
+        "      } else if ((Key.ScanCode == SCAN_DOWN) || (Key.ScanCode == SCAN_RIGHT) || (Key.UnicodeChar == L'j')) {\n"
+        "        Selected = (Selected + 1) % Count;\n"
+        "      } else if (Key.ScanCode == SCAN_HOME) {\n"
+        "        Selected = 0;\n"
+        "      } else if (Key.ScanCode == SCAN_END) {\n"
+        "        Selected = Count - 1;\n"
+        "      } else if ((Key.UnicodeChar >= L'1') && (Key.UnicodeChar <= L'9') && ((UINTN)(Key.UnicodeChar - L'1') < Count)) {\n"
+        "        Selected = Key.UnicodeChar - L'1';\n"
+        "        UniXNULog (\"menu: key %c, booting %u\", Key.UnicodeChar, (UINT32)Selected);\n"
+        "        break;\n"
+        "      } else if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||\n"
+        "                 (Key.UnicodeChar == L' ') || (Key.ScanCode == SCAN_SUSPEND))",
+        "Menu.c add SCAN_LEFT/SCAN_RIGHT navigation",
+    )
+
     print("ALL UEFI dual-boot patches applied cleanly!")
     return 0
 
