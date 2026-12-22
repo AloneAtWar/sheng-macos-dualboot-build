@@ -1470,21 +1470,21 @@ DrawDuotoneIcon (
       }
 
       if (DstSize == SrcSize) {
-        UINT8  V;
+        UINTN  Off;
 
-        V  = Icon[Iy0 * SrcSize + Col];
-        Ap = (UINT32)(V & 0x0FU) * 17U;
-        Aa = (UINT32)((V >> 4) & 0x0FU) * 17U;
+        Off = ((UINTN)Iy0 * SrcSize + Col) * 2U;
+        Ap  = Icon[Off];
+        Aa  = Icon[Off + 1U];
       } else {
         UINT32  SxFp;
         UINT32  Ix0;
         UINT32  Ix1;
         UINT32  Fx;
         UINT32  InvFx;
-        UINT8   V00;
-        UINT8   V10;
-        UINT8   V01;
-        UINT8   V11;
+        UINTN   O00;
+        UINTN   O10;
+        UINTN   O01;
+        UINTN   O11;
 
         SxFp  = (DstSize > 1U) ? (UINT32)(((UINT64)Col * ((UINT64)(SrcSize - 1U) << 8)) / (DstSize - 1U)) : 0U;
         Ix0   = SxFp >> 8;
@@ -1492,15 +1492,15 @@ DrawDuotoneIcon (
         Fx    = SxFp & 0xFFU;
         InvFx = 256U - Fx;
 
-        V00 = Icon[Iy0 * SrcSize + Ix0];
-        V10 = Icon[Iy0 * SrcSize + Ix1];
-        V01 = Icon[Iy1 * SrcSize + Ix0];
-        V11 = Icon[Iy1 * SrcSize + Ix1];
+        O00 = ((UINTN)Iy0 * SrcSize + Ix0) * 2U;
+        O10 = ((UINTN)Iy0 * SrcSize + Ix1) * 2U;
+        O01 = ((UINTN)Iy1 * SrcSize + Ix0) * 2U;
+        O11 = ((UINTN)Iy1 * SrcSize + Ix1) * 2U;
 
-        Ap = ((((UINT32)(V00 & 0x0FU) * 17U * InvFx + (UINT32)(V10 & 0x0FU) * 17U * Fx) * InvFy +
-               ((UINT32)(V01 & 0x0FU) * 17U * InvFx + (UINT32)(V11 & 0x0FU) * 17U * Fx) * Fy + 32768U) >> 16);
-        Aa = ((((UINT32)((V00 >> 4) & 0x0FU) * 17U * InvFx + (UINT32)((V10 >> 4) & 0x0FU) * 17U * Fx) * InvFy +
-               ((UINT32)((V01 >> 4) & 0x0FU) * 17U * InvFx + (UINT32)((V11 >> 4) & 0x0FU) * 17U * Fx) * Fy + 32768U) >> 16);
+        Ap = ((((UINT32)Icon[O00] * InvFx + (UINT32)Icon[O10] * Fx) * InvFy +
+               ((UINT32)Icon[O01] * InvFx + (UINT32)Icon[O11] * Fx) * Fy + 32768U) >> 16);
+        Aa = ((((UINT32)Icon[O00 + 1U] * InvFx + (UINT32)Icon[O10 + 1U] * Fx) * InvFy +
+               ((UINT32)Icon[O01 + 1U] * InvFx + (UINT32)Icon[O11 + 1U] * Fx) * Fy + 32768U) >> 16);
       }
 
       if ((Ap == 0U) && (Aa == 0U)) {
@@ -1638,31 +1638,45 @@ STATIC
 CONST UINT8 *
 SelectHeroIcon (
   IN  CONST UNIXNU_ENTRY             *Entry,
-  OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *AccentSelected
+  IN  BOOLEAN                        Selected,
+  OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *PrimaryOut,
+  OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *AccentOut
   )
 {
   if (((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionAndroid)) ||
       ((Entry->Id != NULL) && (AsciiStriCmp (Entry->Id, "android") == 0)))
   {
-    *AccentSelected = MODERN_PX (0x38, 0xBD, 0xF8);
+    //
+    // Classic Xiaomi 'MI' logo: vibrant Xiaomi Orange (#FF6900) squircle + pure white MI
+    // when selected; gently toned warm orange + soft white when unselected.
+    //
+    *PrimaryOut = Selected ? MODERN_PX (0xFF, 0xFF, 0xFF) : MODERN_PX (0xD8, 0xDF, 0xEA);
+    *AccentOut  = Selected ? MODERN_PX (0xFF, 0x69, 0x00) : MODERN_PX (0xAD, 0x4E, 0x16);
     return mModernHeroIconHyperOS;
   }
 
   if ((Entry->Type == UniXNUEntryXnu) ||
       ((Entry->Id != NULL) && (AsciiStriCmp (Entry->Id, "macos") == 0)))
   {
-    *AccentSelected = MODERN_PX (0x60, 0xA5, 0xFA);
+    //
+    // Classic Apple logo: crisp metallic pearl white (#F4F7FC) when selected,
+    // refined soft silver gray (#9CA6B8) when unselected.
+    //
+    *PrimaryOut = Selected ? MODERN_PX (0xF4, 0xF7, 0xFC) : MODERN_PX (0x9C, 0xA6, 0xB8);
+    *AccentOut  = MODERN_PX (0x00, 0x00, 0x00);
     return mModernHeroIconMacOS;
   }
 
   if ((Entry->Type == UniXNUEntryLinux) ||
       ((Entry->Id != NULL) && (AsciiStriCmp (Entry->Id, "linux") == 0)))
   {
-    *AccentSelected = MODERN_PX (0x34, 0xD3, 0x99);
+    *PrimaryOut = Selected ? mColTextWhite : MODERN_PX (0xB8, 0xC6, 0xDA);
+    *AccentOut  = Selected ? MODERN_PX (0x34, 0xD3, 0x99) : MODERN_PX (0x3B, 0x7A, 0x68);
     return mModernHeroIconLinux;
   }
 
-  *AccentSelected = MODERN_PX (0x93, 0xC5, 0xFD);
+  *PrimaryOut = Selected ? mColTextWhite : MODERN_PX (0xB8, 0xC6, 0xDA);
+  *AccentOut  = Selected ? MODERN_PX (0x93, 0xC5, 0xFD) : MODERN_PX (0x52, 0x76, 0xA8);
   return mModernHeroIconEfi;
 }
 
@@ -1881,7 +1895,6 @@ RenderHeroCard (
   INT32                          Ch;
   INT32                          Radius;
   EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Tile;
-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  IconAccentSel;
   EFI_GRAPHICS_OUTPUT_BLT_PIXEL  IconPrimary;
   EFI_GRAPHICS_OUTPUT_BLT_PIXEL  IconAccent;
   CONST UINT8                    *IconData;
@@ -2032,9 +2045,7 @@ RenderHeroCard (
       280
       );
 
-    IconData    = SelectHeroIcon (Entry, &IconAccentSel);
-    IconPrimary = Selected ? mColTextWhite : MODERN_PX (0xB8, 0xC6, 0xDA);
-    IconAccent  = Selected ? IconAccentSel : MODERN_PX (0x52, 0x76, 0xA8);
+    IconData = SelectHeroIcon (Entry, Selected, &IconPrimary, &IconAccent);
     DrawDuotoneIcon (
       Tile,
       Tw,

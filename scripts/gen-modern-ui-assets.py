@@ -217,28 +217,178 @@ def sd_segment(px: float, py: float, ax: float, ay: float, bx: float, by: float)
     return math.hypot(pax - bax * h, pay - bay * h)
 
 
-def sd_superellipse(px: float, py: float, rx: float, ry: float, p: float = 4.2) -> float:
-    """Approximate signed distance to a smooth iOS/HyperOS-style squircle."""
+def sd_superellipse(px: float, py: float, rx: float, ry: float, p: float = 3.0) -> float:
+    """Signed distance approximation to a superellipse (|x/rx|^p + |y/ry|^p = 1).
+    p = 3.0 is the official Xiaomi Alive Design squircle curve.
+    """
     ax = abs(px) / rx
     ay = abs(py) / ry
     if ax < 1e-7 and ay < 1e-7:
         return -min(rx, ry)
     val = (ax ** p + ay ** p) ** (1.0 / p)
-    # Approximate gradient magnitude for Euclidean distance
     gx = (ax ** (p - 1.0)) / rx
     gy = (ay ** (p - 1.0)) / ry
     grad = math.hypot(gx, gy) * (val ** (1.0 - p))
     return (val - 1.0) / max(grad, 1e-6)
 
 
-def pack_duotone_icon(size: int, eval_fn) -> bytes:
-    """Evaluate eval_fn(nx, ny) -> (primary_alpha, accent_alpha) in [-1, 1]^2 with 4x4 SSAA.
+def parse_svg_cubic_contours(path_d: str, steps: int = 64) -> list[list[tuple[float, float]]]:
+    """Parse SVG path commands (M/m, C/c, S/s, L/l, Z/z) into densely sampled polygon contours."""
+    import re
+    tokens = re.findall(r"[MmCcSsLlZz]|[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?", path_d)
+    contours: list[list[tuple[float, float]]] = []
+    cur: list[tuple[float, float]] = []
+    idx = 0
+    cmd = ""
+    cx = cy = 0.0
+    sx = sy = 0.0
+    prev_c2x = prev_c2y = 0.0
+    prev_was_cubic = False
 
-    Packed as 1 byte/pixel: low nibble = primary (0..15), high nibble = accent (0..15).
+    def next_f() -> float:
+        nonlocal idx
+        v = float(tokens[idx])
+        idx += 1
+        return v
+
+    def add_cubic(x0: float, y0: float, x1: float, y1: float, x2: float, y2: float, x3: float, y3: float) -> None:
+        for i in range(1, steps + 1):
+            t = i / steps
+            mt = 1.0 - t
+            px = mt**3 * x0 + 3 * mt**2 * t * x1 + 3 * mt * t**2 * x2 + t**3 * x3
+            py = mt**3 * y0 + 3 * mt**2 * t * y1 + 3 * mt * t**2 * y2 + t**3 * y3
+            cur.append((px, py))
+
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok.isalpha():
+            cmd = tok
+            idx += 1
+        if cmd in ("M", "m"):
+            if cur:
+                contours.append(cur)
+                cur = []
+            x, y = next_f(), next_f()
+            if cmd == "m":
+                x += cx
+                y += cy
+            cx, cy = x, y
+            sx, sy = x, y
+            cur.append((cx, cy))
+            cmd = "L" if cmd == "M" else "l"
+            prev_was_cubic = False
+        elif cmd in ("L", "l"):
+            x, y = next_f(), next_f()
+            if cmd == "l":
+                x += cx
+                y += cy
+            cx, cy = x, y
+            cur.append((cx, cy))
+            prev_was_cubic = False
+        elif cmd in ("C", "c"):
+            x1, y1, x2, y2, x3, y3 = next_f(), next_f(), next_f(), next_f(), next_f(), next_f()
+            if cmd == "c":
+                x1 += cx; y1 += cy
+                x2 += cx; y2 += cy
+                x3 += cx; y3 += cy
+            add_cubic(cx, cy, x1, y1, x2, y2, x3, y3)
+            prev_c2x, prev_c2y = x2, y2
+            cx, cy = x3, y3
+            prev_was_cubic = True
+        elif cmd in ("S", "s"):
+            x2, y2, x3, y3 = next_f(), next_f(), next_f(), next_f()
+            if cmd == "s":
+                x2 += cx; y2 += cy
+                x3 += cx; y3 += cy
+            if prev_was_cubic:
+                x1, y1 = 2 * cx - prev_c2x, 2 * cy - prev_c2y
+            else:
+                x1, y1 = cx, cy
+            add_cubic(cx, cy, x1, y1, x2, y2, x3, y3)
+            prev_c2x, prev_c2y = x2, y2
+            cx, cy = x3, y3
+            prev_was_cubic = True
+        elif cmd in ("Z", "z"):
+            if cur:
+                contours.append(cur)
+                cur = []
+            cx, cy = sx, sy
+            prev_was_cubic = False
+            cmd = ""
+    if cur:
+        contours.append(cur)
+    return contours
+
+
+def point_in_contours(x: float, y: float, contours: list[list[tuple[float, float]]]) -> bool:
+    """Exact even-odd ray-casting test against closed polygon contours."""
+    inside = False
+    for poly in contours:
+        n = len(poly)
+        if n < 3:
+            continue
+        x0, y0 = poly[-1]
+        for x1, y1 in poly:
+            if ((y1 > y) != (y0 > y)) and (x < (x0 - x1) * (y - y1) / (y0 - y1) + x1):
+                inside = not inside
+            x0, y0 = x1, y1
+    return inside
+
+
+# Canonical Apple logo cubic Bezier paths (814 x 1000 coordinate frame), normalized to [-1, 1]^2
+_APPLE_SVG_RAW = (
+    "M 788.1 340.9 "
+    "c -5.8 4.5 -108.2 62.2 -108.2 190.5 "
+    "c 0 148.4 130.3 200.9 134.2 202.2 "
+    "c -0.6 3.2 -20.7 71.9 -68.7 141.9 "
+    "c -42.8 61.6 -87.5 123.1 -155.5 123.1 "
+    "s -85.5 -39.5 -164 -39.5 "
+    "c -76.5 0 -103.7 40.8 -165.9 40.8 "
+    "s -105.6 -57 -155.5 -127 "
+    "C 46.7 790.7 0 663 0 541.8 "
+    "c 0 -194.4 126.4 -297.5 250.8 -297.5 "
+    "c 66.1 0 121.2 43.4 162.7 43.4 "
+    "c 39.5 0 101.1 -46 176.3 -46 "
+    "c 28.5 0 130.9 2.6 198.3 99.2 z "
+    "M 554.1 159.4 "
+    "c 31.1 -36.9 53.1 -88.1 53.1 -139.3 "
+    "c 0 -7.1 -0.6 -14.3 -1.9 -20.1 "
+    "c -50.6 1.9 -110.8 33.7 -147.1 75.8 "
+    "c -28.5 32.4 -55.1 83.6 -55.1 135.5 "
+    "c 0 7.8 1.3 15.6 1.9 18.1 "
+    "c 3.2 0.6 8.4 1.3 13.6 1.3 "
+    "c 45.4 0 102.5 -30.4 135.5 -71.3 z"
+)
+
+
+def _build_normalized_apple_contours() -> list[list[tuple[float, float]]]:
+    raw = parse_svg_cubic_contours(_APPLE_SVG_RAW, steps=72)
+    xs = [pt[0] for c in raw for pt in c]
+    ys = [pt[1] for c in raw for pt in c]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    cx = (min_x + max_x) * 0.5
+    cy = (min_y + max_y) * 0.5
+    # Fit height to ~1.74 in [-1, 1] (~111px on 128px canvas) to match Xiaomi squircle visual weight
+    scale = 1.76 / (max_y - min_y)
+    # Slight optical shift (+0.02 x for right bite balance, -0.02 y for leaf height balance)
+    return [
+        [((x - cx) * scale + 0.015, (y - cy) * scale - 0.015) for (x, y) in contour]
+        for contour in raw
+    ]
+
+
+APPLE_CONTOURS = _build_normalized_apple_contours()
+
+
+def pack_duotone_icon(size: int, eval_fn, ssaa: int = 8) -> bytes:
+    """Evaluate eval_fn(nx, ny) -> (primary_alpha, accent_alpha) in [-1, 1]^2 with ssaa x ssaa supersampling.
+
+    Packed as 2 bytes/pixel: byte 0 = 8-bit primary alpha (0..255), byte 1 = 8-bit accent alpha (0..255).
     """
-    out = bytearray(size * size)
-    subs = (-0.375, -0.125, 0.125, 0.375)
-    inv_n = 1.0 / (len(subs) * len(subs))
+    out = bytearray(size * size * 2)
+    subs = [((i + 0.5) / ssaa) - 0.5 for i in range(ssaa)]
+    inv_n = 1.0 / (ssaa * ssaa)
     for y in range(size):
         for x in range(size):
             ap = 0.0
@@ -250,9 +400,9 @@ def pack_duotone_icon(size: int, eval_fn) -> bytes:
                     p, a = eval_fn(nx, ny)
                     ap += p
                     aa += a
-            p4 = min(15, max(0, int(round(ap * inv_n * 15.0))))
-            a4 = min(15, max(0, int(round(aa * inv_n * 15.0))))
-            out[y * size + x] = (a4 << 4) | p4
+            idx = (y * size + x) * 2
+            out[idx] = min(255, max(0, int(round(ap * inv_n * 255.0))))
+            out[idx + 1] = min(255, max(0, int(round(aa * inv_n * 255.0))))
     return bytes(out)
 
 
@@ -273,91 +423,68 @@ def pack_mono_icon(size: int, eval_fn) -> bytes:
     return bytes(out)
 
 
+def _in_rect_tr_rounded(x: float, y: float, x0: float, y0: float, x1: float, y1: float, r_tr: float) -> bool:
+    """Point-in-rectangle test where ONLY the top-right corner is rounded with radius r_tr."""
+    if x < x0 or x > x1 or y < y0 or y > y1:
+        return False
+    if r_tr > 0.0 and x > (x1 - r_tr) and y < (y0 + r_tr):
+        dx = x - (x1 - r_tr)
+        dy = y - (y0 + r_tr)
+        return (dx * dx + dy * dy) <= (r_tr * r_tr)
+    return True
+
+
 def icon_hyperos(x: float, y: float) -> tuple[float, float]:
-    """Sleek Xiaomi HyperOS 3 inspired geometric emblem:
-    Precision superellipse ring + flowing luminous horizon wave + orbital twin constellation nodes.
+    """Classic Xiaomi 'MI' logo:
+    Official Kenya Hara n=3 superellipse (Xiaomi Orange) + precision equal-stroke geometric 'MI' (White).
     """
-    # Outer precision squircle ring
-    sq = sd_superellipse(x, y, 0.84, 0.84, 4.4)
-    ring = 1.0 if abs(sq) <= 0.048 else 0.0
-    inside = sq < -0.048
+    # Official Xiaomi n=3 squircle background (accent layer -> Xiaomi Orange #FF6900)
+    sq_inside = sd_superellipse(x, y, 0.86, 0.86, 3.0) <= 0.0
+    if not sq_inside:
+        return 0.0, 0.0
 
-    # Subtle inner radiant wave (HyperOS Alive horizon sweep)
-    wave_y = 0.16 - 0.24 * math.sin((x + 0.15) * 2.55)
-    wave_d = abs(y - wave_y) - (0.046 + 0.015 * math.cos(x * 2.2))
-    wave = 1.0 if (inside and wave_d <= 0.0 and abs(x) <= 0.66) else 0.0
+    # Authentic Xiaomi 'MI' proportional grid:
+    # Stroke width t; M width = 5.0*t, gap = 1.05*t, I width = 1.0*t -> total W = 7.05*t; H = 4.45*t
+    t = 0.146
+    w_m = 5.0 * t
+    gap = 1.05 * t
+    w_i = 1.0 * t
+    total_w = w_m + gap + w_i
+    h = 4.45 * t
 
-    # Secondary softer lower echo arc
-    wave2_y = 0.38 - 0.16 * math.sin((x - 0.15) * 2.35)
-    wave2_d = abs(y - wave2_y) - 0.026
-    wave2 = 0.72 if (inside and wave2_d <= 0.0 and abs(x) <= 0.56) else 0.0
+    mx0 = -total_w * 0.5
+    mx1 = mx0 + w_m
+    my0 = -h * 0.5
+    my1 = h * 0.5
 
-    # Central glowing HyperOS 4-point star / diamond spark in upper-center
-    sx, sy = x + 0.02, y + 0.26
-    # Concave 4-point star (astroid-like)
-    star_v = (abs(sx) ** 0.62 + abs(sy) ** 0.62) ** (1.0 / 0.62)
-    star = 1.0 if star_v <= 0.23 else 0.0
+    r_out = 1.68 * t
+    r_in = r_out - t
 
-    # Orbital satellite nodes (HyperConnect motif)
-    dot1 = 1.0 if sd_circle(x, y, 0.36, -0.34, 0.072) <= 0.0 else 0.0
-    dot2 = 0.85 if sd_circle(x, y, -0.38, -0.22, 0.052) <= 0.0 else 0.0
+    # Outer M arch (sharp top-left, smoothly rounded top-right, flush bottom legs)
+    in_m_outer = _in_rect_tr_rounded(x, y, mx0, my0, mx1, my1, r_out)
+    in_m_inner = _in_rect_tr_rounded(x, y, mx0 + t, my0 + t, mx1 - t, my1 + 0.05, r_in)
+    in_m_arch = in_m_outer and not in_m_inner
 
-    # Subtle ambient fill below wave inside squircle
-    sub_fill = 0.22 if (inside and y > wave_y + 0.05) else 0.0
+    # Standalone center vertical leg inside M (equal width t, 1*t gap below top bar, flush bottom)
+    cx0 = mx0 + 2.0 * t
+    cx1 = cx0 + t
+    in_m_mid = (cx0 <= x <= cx1) and (my0 + 1.90 * t <= y <= my1)
 
-    primary = max(ring * 0.92, star, wave * 0.95)
-    accent = max(dot1, dot2, wave2, sub_fill, ring * 0.32 if y < 0.0 else 0.0)
-    # Keep accent clean where primary is fully opaque
-    accent = max(0.0, accent - primary * 0.45)
-    return clamp01(primary), clamp01(accent)
+    # Standalone right vertical bar 'I' (equal width t, full height h)
+    ix0 = mx1 + gap
+    ix1 = ix0 + w_i
+    in_i = (ix0 <= x <= ix1) and (my0 <= y <= my1)
+
+    in_mi = in_m_arch or in_m_mid or in_i
+    return (1.0 if in_mi else 0.0), 1.0
 
 
 def icon_macos(x: float, y: float) -> tuple[float, float]:
-    """Refined minimalist macOS Finder emblem:
-    Precision squircle frame, signature gentle S-curve face split, crisp rounded eyes, smooth smile arc.
+    """Classic Apple logo:
+    Exact canonical cubic Bezier silhouette (bitten apple + right-leaning leaf), metallic pearl white.
     """
-    sq = sd_superellipse(x, y, 0.84, 0.84, 4.4)
-    ring = 1.0 if abs(sq) <= 0.048 else 0.0
-    inside = sq < -0.048
-
-    # Right half subtle luminous tint separated by classic Finder nose profile curve
-    # Curve runs from top (0.04, -0.78) dipping slightly left (-0.08, 0.04), notch right (0.06, 0.08), down to (-0.02, 0.78)
-    if y < 0.05:
-        split_x = 0.05 - 0.13 * ((y + 0.80) / 0.85) ** 1.25
-    elif y < 0.14:
-        t = (y - 0.05) / 0.09
-        split_x = -0.08 + 0.16 * t
-    else:
-        t = (y - 0.14) / 0.68
-        split_x = 0.08 - 0.06 * (t ** 0.9)
-
-    # Distance to the split line (vertical-ish curve)
-    nose_d = abs(x - split_x)
-    # Horizontal nose shelf near y = 0.095
-    shelf_d = sd_segment(x, y, -0.08, 0.05, 0.08, 0.135)
-    split_stroke = 1.0 if (inside and min(nose_d, shelf_d) <= 0.036 and abs(y) <= 0.78) else 0.0
-
-    # Subtle duotone fill on the left side (classic Finder cool blue side)
-    left_tint = 0.24 if (inside and x < split_x - 0.036) else 0.0
-
-    # Two crisp vertical pill eyes
-    eye_l = 1.0 if sd_segment(x, y, -0.34, -0.27, -0.34, -0.10) <= 0.052 else 0.0
-    eye_r = 1.0 if sd_segment(x, y, 0.34, -0.27, 0.34, -0.10) <= 0.052 else 0.0
-
-    # Friendly geometric smile arc centered at (0, 0.02) with radius 0.44, angle 32..148 deg
-    ang = math.atan2(y - 0.02, x)
-    smile_r = abs(math.hypot(x, y - 0.02) - 0.45)
-    # Rounded endcaps at angles 36 deg and 144 deg
-    a1, a2 = math.radians(38), math.radians(142)
-    cap1 = sd_circle(x, y, 0.45 * math.cos(a1), 0.02 + 0.45 * math.sin(a1), 0.044)
-    cap2 = sd_circle(x, y, 0.45 * math.cos(a2), 0.02 + 0.45 * math.sin(a2), 0.044)
-    in_arc = (a1 <= ang <= a2) and (smile_r <= 0.044)
-    smile = 1.0 if (in_arc or cap1 <= 0.0 or cap2 <= 0.0) else 0.0
-
-    primary = max(ring * 0.92, eye_l, eye_r, smile)
-    accent = max(split_stroke * 0.90, left_tint, ring * 0.30 if x < 0.0 else 0.0)
-    accent = max(0.0, accent - primary * 0.5)
-    return clamp01(primary), clamp01(accent)
+    inside = point_in_contours(x, y, APPLE_CONTOURS)
+    return (1.0 if inside else 0.0), 0.0
 
 
 def icon_linux(x: float, y: float) -> tuple[float, float]:
@@ -447,14 +574,14 @@ def dock_exit(x: float, y: float) -> float:
 
 
 def write_icons_header(path: Path) -> None:
-    hero_size = 120
+    hero_size = 128
     dock_size = 34
 
     hero_icons = [
-        ("HyperOS", pack_duotone_icon(hero_size, icon_hyperos)),
-        ("MacOS", pack_duotone_icon(hero_size, icon_macos)),
-        ("Linux", pack_duotone_icon(hero_size, icon_linux)),
-        ("Efi", pack_duotone_icon(hero_size, icon_efi)),
+        ("HyperOS", pack_duotone_icon(hero_size, icon_hyperos, ssaa=8)),
+        ("MacOS", pack_duotone_icon(hero_size, icon_macos, ssaa=8)),
+        ("Linux", pack_duotone_icon(hero_size, icon_linux, ssaa=4)),
+        ("Efi", pack_duotone_icon(hero_size, icon_efi, ssaa=4)),
     ]
     dock_icons = [
         ("Fastboot", pack_mono_icon(dock_size, dock_fastboot)),
