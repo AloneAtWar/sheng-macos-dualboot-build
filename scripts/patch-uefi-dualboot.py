@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import re
 import shutil
 
 
@@ -1062,6 +1063,7 @@ def main() -> int:
         "  }",
         "  UserActive      = FALSE;\n"
         "  ExplicitPaused  = FALSE;\n"
+        "  Previous        = Selected;\n"
         "  RotateAccum     = 0;\n"
         "  LastShownSecond = -2;\n"
         "  LastShownTarget = (UINTN)-1;\n"
@@ -1217,9 +1219,166 @@ def main() -> int:
         "    if (RemainingMs < 0) {\n"
         "      UniXNUUiUpdateProgress (Ui, Config, Selected, -1, 0);\n"
         "    }\n"
+        "  }\n\n"
+        "  if (Selected != Previous) {\n"
+        "    UniXNUUiUpdateProgress (Ui, Config, Selected, -1, 0);\n"
+        "    UniXNUUiDrawEntry (Ui, Config, Previous, FALSE);\n"
+        "    UniXNUUiDrawEntry (Ui, Config, Selected, TRUE);\n"
         "  }",
         "Menu.c follow selected OS with 8s countdown reset, utility pause, Esc pause, Left/Right nav & touch",
     )
+
+    # 7. Show clean "Loading <Title>..." / "Starting <Title>..." transition on graphics UI before boot
+    replace_once(
+        unilib / "Main.c",
+        "    Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);",
+        "    if ((Ui.Mode == UniXNUUiGraphics) &&\n"
+        "        !((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionExit)))\n"
+        "    {\n"
+        "      CHAR16  StatusLine[128];\n\n"
+        "      UniXNUUiUpdateProgress (&Ui, &Config, Index, -1, 0);\n"
+        "      if (Entry->Type == UniXNUEntryAction) {\n"
+        "        UnicodeSPrint (StatusLine, sizeof (StatusLine), L\"Starting %s...\", Entry->Title);\n"
+        "      } else {\n"
+        "        UnicodeSPrint (StatusLine, sizeof (StatusLine), L\"Loading %s...\", Entry->Title);\n"
+        "      }\n\n"
+        "      UniXNUUiDrawStatus (&Ui, 0, StatusLine);\n"
+        "    }\n\n"
+        "    Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);",
+        "Main.c hide countdown progress bar and show Loading/Starting transition before boot",
+    )
+
+    # 8. Silence DarwinBoot normal-path Print() calls (route to DEBUG_INFO) so GraphicsConsoleDxe
+    #    never stamps a black text overlay box over our modern aurora UI during successful kernel
+    #    loading, while preserving all fatal error/refusal Print() & DiagDraw() diagnostics.
+    darwin_c = args.unixnu / "drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c"
+    darwin_normal_prints = [
+        (
+            '          Print (L"DARWINBOOT: window auto 0x%lx (config 0x%lx, high 0x%lx..0x%lx usable 0x%lx)\\n",\n'
+            '                 (UINT64)WindowSize, (UINT64)ConfigWindowSize, (UINT64)HighMin, (UINT64)HighMax, (UINT64)HighUsable);',
+            '          DEBUG ((DEBUG_INFO, "DARWINBOOT: window auto 0x%lx (config 0x%lx, high 0x%lx..0x%lx usable 0x%lx)\\n",\n'
+            '                 (UINT64)WindowSize, (UINT64)ConfigWindowSize, (UINT64)HighMin, (UINT64)HighMax, (UINT64)HighUsable));',
+            "DarwinBoot.c silence window auto info",
+        ),
+        (
+            '      Print (L"DARWINBOOT: window auto 0x%lx failed (%r), falling back to config 0x%lx\\n",\n'
+            '             (UINT64)WindowSize, Status, (UINT64)ConfigWindowSize);',
+            '      DEBUG ((DEBUG_INFO, "DARWINBOOT: window auto 0x%lx failed (%r), falling back to config 0x%lx\\n",\n'
+            '             (UINT64)WindowSize, Status, (UINT64)ConfigWindowSize));',
+            "DarwinBoot.c silence window auto fallback info",
+        ),
+        (
+            '  Print (L"DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\\n",\n'
+            '         Kernel.Base, Address, ArgsAddress, Address + Kernel.Entry - Kernel.Base, (UINT64)WindowSize);',
+            '  DEBUG ((DEBUG_INFO, "DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\\n",\n'
+            '         Kernel.Base, Address, ArgsAddress, Address + Kernel.Entry - Kernel.Base, (UINT64)WindowSize));',
+            "DarwinBoot.c silence ARM64 address summary",
+        ),
+        (
+            '    Print (L"DARWINBOOT: payload disk not located; disabling outside-bs for safety\\n");',
+            '    DEBUG ((DEBUG_INFO, "DARWINBOOT: payload disk not located; disabling outside-bs for safety\\n"));',
+            "DarwinBoot.c silence payload disk fallback info",
+        ),
+        (
+            '    Print (L"DARWINBOOT: payload disk 0x%lx + 0x%lx type %d state %x usable 0x%lx\\n",\n'
+            '           Inputs[DARWIN_INPUT_PAYLOAD_DISK].Base, Inputs[DARWIN_INPUT_PAYLOAD_DISK].Size, (INT32)Inputs[DARWIN_INPUT_PAYLOAD_DISK].Type,\n'
+            '           Inputs[DARWIN_INPUT_PAYLOAD_DISK].State, Inputs[DARWIN_INPUT_PAYLOAD_DISK].Usable);',
+            '    DEBUG ((DEBUG_INFO, "DARWINBOOT: payload disk 0x%lx + 0x%lx type %d state %x usable 0x%lx\\n",\n'
+            '           Inputs[DARWIN_INPUT_PAYLOAD_DISK].Base, Inputs[DARWIN_INPUT_PAYLOAD_DISK].Size, (INT32)Inputs[DARWIN_INPUT_PAYLOAD_DISK].Type,\n'
+            '           Inputs[DARWIN_INPUT_PAYLOAD_DISK].State, Inputs[DARWIN_INPUT_PAYLOAD_DISK].Usable));',
+            "DarwinBoot.c silence payload disk info",
+        ),
+        (
+            '    Print (L"DARWINBOOT: initrd buffer 0x%lx + 0x%lx type %d state %x usable 0x%lx\\n",\n'
+            '           Inputs[DARWIN_INPUT_INITRD].Base, Inputs[DARWIN_INPUT_INITRD].Size, (INT32)Inputs[DARWIN_INPUT_INITRD].Type,\n'
+            '           Inputs[DARWIN_INPUT_INITRD].State, Inputs[DARWIN_INPUT_INITRD].Usable);',
+            '    DEBUG ((DEBUG_INFO, "DARWINBOOT: initrd buffer 0x%lx + 0x%lx type %d state %x usable 0x%lx\\n",\n'
+            '           Inputs[DARWIN_INPUT_INITRD].Base, Inputs[DARWIN_INPUT_INITRD].Size, (INT32)Inputs[DARWIN_INPUT_INITRD].Type,\n'
+            '           Inputs[DARWIN_INPUT_INITRD].State, Inputs[DARWIN_INPUT_INITRD].Usable));',
+            "DarwinBoot.c silence initrd buffer info",
+        ),
+        (
+            '    Print (L"DARWINBOOT: free memory outside the window: %lu ranges of %lu, 0x%lx bytes (fdt=0x%lx bs=%u splash-tail=0x%lx pil=0x%lx)\\n",\n'
+            '           (UINT64)OutsideCount, (UINT64)OutsideCapacity, OutsideBytes, FirmwareFdt,\n'
+            '           OutsideBootServices ? 1U : 0U, SplashTailBytes, UnusedPilBytes);',
+            '    DEBUG ((DEBUG_INFO, "DARWINBOOT: free memory outside the window: %lu ranges of %lu, 0x%lx bytes (fdt=0x%lx bs=%u splash-tail=0x%lx pil=0x%lx)\\n",\n'
+            '           (UINT64)OutsideCount, (UINT64)OutsideCapacity, OutsideBytes, FirmwareFdt,\n'
+            '           OutsideBootServices ? 1U : 0U, SplashTailBytes, UnusedPilBytes));',
+            "DarwinBoot.c silence free memory outside window summary",
+        ),
+        (
+            '        Print (L"DARWINBOOT: dxe-hole 0x%lx + 0x%lx type=%u\\n", DStart, DEnd - DStart, Desc->Type);',
+            '        DEBUG ((DEBUG_INFO, "DARWINBOOT: dxe-hole 0x%lx + 0x%lx type=%u\\n", DStart, DEnd - DStart, Desc->Type));',
+            "DarwinBoot.c silence dxe-hole info",
+        ),
+        (
+            '      Print (L"DARWINBOOT: outside 0x%lx + 0x%lx\\n",\n'
+            '             DarwinRangeBase ((UINT8 *)(UINTN)(TreeAddress + OutsideOffset), Index),\n'
+            '             DarwinRangeSize ((UINT8 *)(UINTN)(TreeAddress + OutsideOffset), Index));',
+            '      DEBUG ((DEBUG_INFO, "DARWINBOOT: outside 0x%lx + 0x%lx\\n",\n'
+            '             DarwinRangeBase ((UINT8 *)(UINTN)(TreeAddress + OutsideOffset), Index),\n'
+            '             DarwinRangeSize ((UINT8 *)(UINTN)(TreeAddress + OutsideOffset), Index)));',
+            "DarwinBoot.c silence outside range info",
+        ),
+        (
+            '    Print (L"DARWINBOOT: window head=0x%lx usable=0x%lx excluded ranges=%lu of %lu\\n",\n'
+            '           HeadSize, Args->MemorySizeActual, (UINT64)ExcludedCount, (UINT64)ExcludedCapacity);',
+            '    DEBUG ((DEBUG_INFO, "DARWINBOOT: window head=0x%lx usable=0x%lx excluded ranges=%lu of %lu\\n",\n'
+            '           HeadSize, Args->MemorySizeActual, (UINT64)ExcludedCount, (UINT64)ExcludedCapacity));',
+            "DarwinBoot.c silence window head summary",
+        ),
+        (
+            '      Print (L"DARWINBOOT: excluded 0x%lx + 0x%lx\\n", DarwinRangeBase (Excluded, Index), DarwinRangeSize (Excluded, Index));',
+            '      DEBUG ((DEBUG_INFO, "DARWINBOOT: excluded 0x%lx + 0x%lx\\n", DarwinRangeBase (Excluded, Index), DarwinRangeSize (Excluded, Index)));',
+            "DarwinBoot.c silence excluded range info",
+        ),
+        (
+            '  Print (L"DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\\n",\n'
+            '         Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]);',
+            '  DEBUG ((DEBUG_INFO, "DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\\n",\n'
+            '         Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]));',
+            "DarwinBoot.c silence video geometry info",
+        ),
+        (
+            '  Print (L"DARWINBOOT: command line: %a\\n", CommandLine);',
+            '  DEBUG ((DEBUG_INFO, "DARWINBOOT: command line: %a\\n", CommandLine));',
+            "DarwinBoot.c silence command line info",
+        ),
+        (
+            '  Print (L"DARWINBOOT: inputs validated; exiting boot services\\n");',
+            '  DEBUG ((DEBUG_INFO, "DARWINBOOT: inputs validated; exiting boot services\\n"));',
+            "DarwinBoot.c silence exiting boot services info",
+        ),
+        (
+            '    Print (L"DARWINBOOT: loader v2 installed EL%u\\n", (UINT32)(DarwinCurrentEl () >> 2));',
+            '    DEBUG ((DEBUG_INFO, "DARWINBOOT: loader v2 installed EL%u\\n", (UINT32)(DarwinCurrentEl () >> 2)));',
+            "DarwinBoot.c silence loader v2 installed info",
+        ),
+    ]
+    for old_s, new_s, label in darwin_normal_prints:
+        replace_once(darwin_c, old_s, new_s, label)
+
+    remaining_prints = [
+        line.strip()
+        for line in darwin_c.read_text(encoding="utf-8").splitlines()
+        if re.search(r"\bPrint\s*\(", line)
+    ]
+    expected_error_markers = (
+        "attr %lx size %lu limit %lu",
+        "unsupported inputs or exception level",
+        "ramdisk layout rejected",
+        "boot args rejected",
+        "used %lu window %lu kernel %lu ramdisk %lu",
+        "boot refused:",
+    )
+    if len(remaining_prints) != len(expected_error_markers) or not all(
+        any(m in line for m in expected_error_markers) for line in remaining_prints
+    ):
+        raise SystemExit(
+            "ERROR: unexpected Print() calls remaining in DarwinBoot.c:\n"
+            + "\n".join(remaining_prints)
+        )
+    print(f"[OK]   DarwinBoot.c verified: 15 normal-path Print() silenced, {len(remaining_prints)} error/refusal Print() preserved")
 
     print("ALL UEFI dual-boot patches applied cleanly!")
     return 0

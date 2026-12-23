@@ -781,10 +781,77 @@ RunSmoothProgressUnitTest (
     return 1;
   }
 
+  //
+  // 6. Loading transition on macOS 27.3 from active countdown:
+  //    UniXNUUiModernUpdateProgress(..., -1, 0) + DrawStatus(0, L"Loading macOS 27.3...")
+  //    must hide the countdown bar, restore the centered focus pill matching fresh RenderHeroCard
+  //    bit-for-bit, leave zero top-bar pixels, and render crisp non-muted Loading text with zero
+  //    stale pixels from the prior countdown string.
+  //
+  {
+    static CHAR16  StatusLoadingMac[] = L"Loading macOS 27.3...";
+    UINT32         StatusBrightPx;
+    UINT32         Sy;
+    UINT32         Sx;
+    UINT32         L1;
+    UINT32         R1;
+
+    UniXNUUiModernDrawEntry (&Ui, &Config, 0U, FALSE);
+    UniXNUUiModernDrawEntry (&Ui, &Config, 1U, TRUE);
+    UniXNUUiModernUpdateProgress (&Ui, &Config, 1U, 5200, 8000);
+    UniXNUUiModernDrawStatus (&Ui, 0, StatusMac8);
+
+    // Transition right before UniXNUBootEntry:
+    UniXNUUiModernUpdateProgress (&Ui, &Config, 1U, -1, 0);
+    UniXNUUiModernDrawStatus (&Ui, 0, StatusLoadingMac);
+
+    MeasureBarPixels (Card1BarX, Card1BarY, Card1BarW, Card1BarH, &W1, &L1, &R1, &S1);
+    if ((W1 == 0U) || (W1 >= 120U) || (L1 != (Card1BarW - 1U - R1))) {
+      fprintf (stderr, "FAIL: Loading transition card pill unexpected (w=%u [%u..%u])\n", W1, L1, R1);
+      return 1;
+    }
+
+    Snap = (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)malloc ((size_t)FB_W * FB_H * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
+    if (Snap == NULL) {
+      return 1;
+    }
+
+    memcpy (Snap, gFb, (size_t)FB_W * FB_H * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
+    UniXNUUiModernDrawEntry (&Ui, &Config, 1U, TRUE);
+    Diff = MaxRegionDiffVsBuf (Snap, mModern.Boxes[1].X, mModern.Boxes[1].Y, mModern.Boxes[1].W, mModern.Boxes[1].H);
+    free (Snap);
+    if (Diff != 0U) {
+      fprintf (stderr, "FAIL: Loading transition card strip differs from fresh RenderHeroCard (maxDiff=%u)\n", Diff);
+      return 1;
+    }
+
+    // Verify status band has crisp bright pixels (>= 180 blue channel from mColTextSoft)
+    // and zero stale pixels in the removed top-bar zone.
+    StatusBrightPx = 0U;
+    for (Sy = mModern.StatusY; Sy < mModern.StatusY + mModern.StatusH; Sy++) {
+      for (Sx = 0U; Sx < FB_W; Sx++) {
+        if (gFb[(UINTN)Sy * FB_W + Sx].Blue >= 180U) {
+          StatusBrightPx++;
+        }
+      }
+    }
+
+    if (StatusBrightPx < 200U) {
+      fprintf (stderr, "FAIL: Loading status text too dim or missing (brightPx=%u)\n", StatusBrightPx);
+      return 1;
+    }
+
+    Diff = MaxRegionDiffVsBuf (mModern.BgBuf, TopCheckX, TopCheckY, TopCheckW, TopCheckH);
+    if (Diff != 0U) {
+      fprintf (stderr, "FAIL: top bar zone not clean during Loading transition (diff=%u)\n", Diff);
+      return 1;
+    }
+  }
+
   printf (
-    "[TEST] Migration, utility pause, Esc pause & fallback status verified:\n"
+    "[TEST] Migration, utility pause, Esc pause, Loading transition & fallback status verified:\n"
     "       Esc paused pill on HyperOS 3: w=%u[%u..%u], parityDiff=0, topZoneDiff=0\n"
-    "[PASS] All single progress bar & countdown-follow assertions succeeded!\n",
+    "[PASS] All single progress bar, Loading transition & countdown-follow assertions succeeded!\n",
     W0,
     L0,
     R0
@@ -1089,6 +1156,13 @@ main (
 
     snprintf (PathBuf, sizeof (PathBuf), "%s/preview-modern-mid-countdown.ppm", OutDir);
     RenderScenario (PathBuf, NULL, 0, 4150, 8000, StatusMid);
+  }
+
+  {
+    static CHAR16  StatusLoading[] = L"Loading macOS 27.3...";
+
+    snprintf (PathBuf, sizeof (PathBuf), "%s/preview-modern-loading.ppm", OutDir);
+    RenderScenario (PathBuf, WallpaperBmp, 1, -1, 0, StatusLoading);
   }
 
   free (gFb);

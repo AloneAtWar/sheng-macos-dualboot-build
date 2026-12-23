@@ -3141,6 +3141,24 @@ UniXNUUiModernUpdateProgress (
   }
 }
 
+STATIC
+BOOLEAN
+IsTransitionStatus (
+  IN CONST CHAR16  *Text
+  )
+{
+  if (Text == NULL) {
+    return FALSE;
+  }
+
+  return ((Text[0] == L'L') && (Text[1] == L'o') && (Text[2] == L'a') &&
+          (Text[3] == L'd') && (Text[4] == L'i') && (Text[5] == L'n') &&
+          (Text[6] == L'g') && (Text[7] == L' ')) ||
+         ((Text[0] == L'S') && (Text[1] == L't') && (Text[2] == L'a') &&
+          (Text[3] == L'r') && (Text[4] == L't') && (Text[5] == L'i') &&
+          (Text[6] == L'n') && (Text[7] == L'g') && (Text[8] == L' '));
+}
+
 VOID
 UniXNUUiModernDrawStatus (
   IN UNIXNU_UI      *Ui,
@@ -3233,7 +3251,7 @@ UniXNUUiModernDrawStatus (
           0,
           &mModernFontBody,
           Text,
-          mModern.CountdownActive ? mColTextSoft : mColTextMuted,
+          (mModern.CountdownActive || IsTransitionStatus (Text)) ? mColTextSoft : mColTextMuted,
           255U,
           Ui->Width - ModernScale (160U)
           );
