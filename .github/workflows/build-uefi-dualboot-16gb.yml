@@ -96,7 +96,7 @@ jobs:
           test "$FD_SZ" -eq 3145728
 
           # Verify required dual-boot modules are present and BootGuard is absent
-          for mod in ShengUfsBlockIoDxe ShengCoverKeyboardDxe ShengKeyInputDxe DarwinBoot UniXNU; do
+          for mod in ShengUfsBlockIoDxe ShengCoverKeyboardDxe ShengKeyInputDxe ShengTouchDxe DarwinBoot UniXNU; do
             grep -q "$mod" "$FV_DIR/FVMAIN.inf" || { echo "MISSING $mod in FVMAIN.inf" >&2; exit 1; }
             echo "[OK] $mod present in FVMAIN.inf"
           done

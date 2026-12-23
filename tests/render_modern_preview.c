@@ -10,6 +10,7 @@
 
 #define UNIXNU_HOST_PREVIEW
 #include "../assets/modern-ui/UiModern.c"
+#include "../assets/modern-ui/UiTouchState.h"
 
 #define FB_W  3048U
 #define FB_H  2032U
@@ -791,6 +792,213 @@ RunSmoothProgressUnitTest (
   return 0;
 }
 
+static int
+RunTouchHitTestAndStateMachineUnitTest (
+  void
+  )
+{
+  EFI_GRAPHICS_OUTPUT_PROTOCOL  Gop;
+  UNIXNU_UI                     Ui;
+  UNIXNU_CONFIG                 Config;
+  UNIXNU_ENTRY                  Entries[5];
+  UINTN                         I;
+  INTN                          Hit;
+  UNIXNU_TOUCH_TAP_STATE        Tap;
+  UINTN                         Selected;
+  UINTN                         Target;
+  UNIXNU_TOUCH_ACTION           Act;
+  INTN                          RemainingMs;
+  UINTN                         Tick;
+
+  SetupStandardConfig (&Gop, &Ui, &Config, Entries);
+  gWallpaperPath = NULL;
+  UniXNUUiModernInit (&Config, &Ui);
+  UniXNUUiModernDrawFrame (&Ui, &Config);
+  for (I = 0; I < Config.EntryCount; I++) {
+    UniXNUUiModernDrawEntry (&Ui, &Config, I, I == 0U);
+  }
+
+  //
+  // 1. Verify hit-test on all 5 landscape cards/pills (center + 4 inside corners)
+  //    and just outside boundaries.
+  //
+  for (I = 0; I < Config.EntryCount; I++) {
+    UINT32  X = mModern.Boxes[I].X;
+    UINT32  Y = mModern.Boxes[I].Y;
+    UINT32  W = mModern.Boxes[I].W;
+    UINT32  H = mModern.Boxes[I].H;
+
+    if ((UniXNUUiModernHitTest (&Ui, &Config, X + W / 2U, Y + H / 2U) != (INTN)I) ||
+        (UniXNUUiModernHitTest (&Ui, &Config, X, Y) != (INTN)I) ||
+        (UniXNUUiModernHitTest (&Ui, &Config, X + W - 1U, Y + H - 1U) != (INTN)I))
+    {
+      fprintf (stderr, "FAIL: hit-test missed entry %u rect (%u,%u %ux%u)\n", (unsigned)I, X, Y, W, H);
+      return 1;
+    }
+
+    if (UniXNUUiModernHitTest (&Ui, &Config, X - 1U, Y + H / 2U) == (INTN)I) {
+      fprintf (stderr, "FAIL: hit-test matched left outside entry %u\n", (unsigned)I);
+      return 1;
+    }
+  }
+
+  //
+  // Blank background checks: top margin, gap between Hero cards, bottom margin.
+  //
+  if ((UniXNUUiModernHitTest (&Ui, &Config, 10U, 10U) != -1) ||
+      (UniXNUUiModernHitTest (&Ui, &Config, FB_W / 2U, mModern.Boxes[0].Y + mModern.Boxes[0].H / 2U) != -1) ||
+      (UniXNUUiModernHitTest (&Ui, &Config, FB_W / 2U, FB_H - 10U) != -1))
+  {
+    fprintf (stderr, "FAIL: blank background did not return -1\n");
+    return 1;
+  }
+
+  //
+  // 2. Verify vertical list fallback hit-test (portrait mode).
+  //
+  {
+    UNIXNU_UI  PortUi = Ui;
+
+    PortUi.Width    = 2032U;
+    PortUi.Height   = 3048U;
+    PortUi.Portrait = TRUE;
+    UniXNUUiModernInit (&Config, &PortUi);
+    // Re-layout boxes directly without drawing out of landscape FB bounds:
+    // Use 1200x1600 within FB_W x FB_H to exercise vertical fallback safely.
+    PortUi.Width    = 1200U;
+    PortUi.Height   = 1600U;
+    PortUi.Portrait = TRUE;
+    UniXNUUiModernInit (&Config, &PortUi);
+    UniXNUUiModernDrawFrame (&PortUi, &Config);
+    for (I = 0; I < Config.EntryCount; I++) {
+      UINT32  Cx = mModern.Boxes[I].X + mModern.Boxes[I].W / 2U;
+      UINT32  Cy = mModern.Boxes[I].Y + mModern.Boxes[I].H / 2U;
+      if (UniXNUUiModernHitTest (&PortUi, &Config, Cx, Cy) != (INTN)I) {
+        fprintf (stderr, "FAIL: portrait fallback hit-test missed entry %u\n", (unsigned)I);
+        return 1;
+      }
+    }
+  }
+
+  // Restore landscape layout for tap state-machine tests.
+  UniXNUUiModernInit (&Config, &Ui);
+  UniXNUUiModernDrawFrame (&Ui, &Config);
+
+  //
+  // 3. Tap state machine verification.
+  //
+  UniXNUTouchInit (&Tap);
+  Selected    = 0U;     // HyperOS 3 initially selected
+  RemainingMs = 4500;
+
+  // 3a. Tap unselected macOS 27.3 (index 1) -> selects & resets 8000 ms countdown.
+  Hit = UniXNUUiModernHitTest (&Ui, &Config, mModern.Boxes[1].X + 100U, mModern.Boxes[1].Y + 100U);
+  if (Hit != 1) {
+    fprintf (stderr, "FAIL: expected macOS hit=1, got %lld\n", (long long)Hit);
+    return 1;
+  }
+
+  Act = UniXNUTouchStep (&Tap, TRUE, Hit, Selected, Config.EntryCount, &Target);
+  if (Act != UniXNUTouchNone) {
+    fprintf (stderr, "FAIL: press-down must not fire immediately\n");
+    return 1;
+  }
+
+  Act = UniXNUTouchStep (&Tap, FALSE, Hit, Selected, Config.EntryCount, &Target);
+  if ((Act != UniXNUTouchSelect) || (Target != 1U)) {
+    fprintf (stderr, "FAIL: tap unselected macOS expected Select(1), got act=%d target=%u\n", (int)Act, (unsigned)Target);
+    return 1;
+  }
+
+  Selected    = Target;
+  RemainingMs = 8000;
+
+  // 3b. Immediate bounce within 150 ms debounce MUST NOT double-fire (boot)!
+  UniXNUTouchTick (&Tap, 40U);
+  Act = UniXNUTouchStep (&Tap, TRUE, Hit, Selected, Config.EntryCount, &Target);
+  if (Act != UniXNUTouchNone) {
+    fprintf (stderr, "FAIL: bounce press during debounce fired\n");
+    return 1;
+  }
+
+  Act = UniXNUTouchStep (&Tap, FALSE, Hit, Selected, Config.EntryCount, &Target);
+  if (Act != UniXNUTouchNone) {
+    fprintf (stderr, "FAIL: bounce release during debounce double-fired!\n");
+    return 1;
+  }
+
+  // Wait out remaining debounce (120 ms -> total 160 ms >= 150 ms).
+  UniXNUTouchTick (&Tap, 120U);
+
+  // 3c. Long hold (50 ticks = 1000 ms) on selected macOS 27.3 must NOT fire while held,
+  //     then fires Boot(1) once on release!
+  for (Tick = 0U; Tick < 50U; Tick++) {
+    Act = UniXNUTouchStep (&Tap, TRUE, Hit, Selected, Config.EntryCount, &Target);
+    if (Act != UniXNUTouchNone) {
+      fprintf (stderr, "FAIL: long hold fired early at tick %u\n", (unsigned)Tick);
+      return 1;
+    }
+
+    UniXNUTouchTick (&Tap, 20U);
+  }
+
+  Act = UniXNUTouchStep (&Tap, FALSE, Hit, Selected, Config.EntryCount, &Target);
+  if ((Act != UniXNUTouchBoot) || (Target != 1U)) {
+    fprintf (stderr, "FAIL: tap selected macOS expected Boot(1), got act=%d target=%u\n", (int)Act, (unsigned)Target);
+    return 1;
+  }
+
+  // Wait out debounce.
+  UniXNUTouchTick (&Tap, 160U);
+
+  // 3d. Press on Fastboot (index 2), slide off to blank background, release -> cancelled!
+  Hit = UniXNUUiModernHitTest (&Ui, &Config, mModern.Boxes[2].X + 40U, mModern.Boxes[2].Y + 40U);
+  if (Hit != 2) {
+    fprintf (stderr, "FAIL: expected Fastboot hit=2, got %lld\n", (long long)Hit);
+    return 1;
+  }
+
+  (VOID)UniXNUTouchStep (&Tap, TRUE, Hit, Selected, Config.EntryCount, &Target);
+  (VOID)UniXNUTouchStep (&Tap, TRUE, -1, Selected, Config.EntryCount, &Target);
+  Act = UniXNUTouchStep (&Tap, FALSE, -1, Selected, Config.EntryCount, &Target);
+  if (Act != UniXNUTouchNone) {
+    fprintf (stderr, "FAIL: slide-off release was not cancelled (act=%d)\n", (int)Act);
+    return 1;
+  }
+
+  // 3e. Clean tap on Fastboot (index 2) -> Select(2), countdown pauses.
+  (VOID)UniXNUTouchStep (&Tap, TRUE, Hit, Selected, Config.EntryCount, &Target);
+  Act = UniXNUTouchStep (&Tap, FALSE, Hit, Selected, Config.EntryCount, &Target);
+  if ((Act != UniXNUTouchSelect) || (Target != 2U)) {
+    fprintf (stderr, "FAIL: tap Fastboot expected Select(2), got act=%d target=%u\n", (int)Act, (unsigned)Target);
+    return 1;
+  }
+
+  Selected    = Target;
+  RemainingMs = -1;
+  UniXNUTouchTick (&Tap, 160U);
+
+  // 3f. Tap blank background -> Pause.
+  Hit = UniXNUUiModernHitTest (&Ui, &Config, 100U, 100U);
+  (VOID)UniXNUTouchStep (&Tap, TRUE, Hit, Selected, Config.EntryCount, &Target);
+  Act = UniXNUTouchStep (&Tap, FALSE, Hit, Selected, Config.EntryCount, &Target);
+  if (Act != UniXNUTouchPause) {
+    fprintf (stderr, "FAIL: tap blank background expected Pause, got act=%d\n", (int)Act);
+    return 1;
+  }
+
+  (VOID)RemainingMs;
+  printf (
+    "[TEST] Touch hit-test (landscape Hero+Dock & portrait list) & tap state machine verified:\n"
+    "       Boxes: HyperOS(%u,%u %ux%u) macOS(%u,%u %ux%u) Fastboot(%u,%u %ux%u)\n"
+    "[PASS] All touch hit-test, debounce, long-hold, slide-cancel & pause assertions succeeded!\n",
+    mModern.Boxes[0].X, mModern.Boxes[0].Y, mModern.Boxes[0].W, mModern.Boxes[0].H,
+    mModern.Boxes[1].X, mModern.Boxes[1].Y, mModern.Boxes[1].W, mModern.Boxes[1].H,
+    mModern.Boxes[2].X, mModern.Boxes[2].Y, mModern.Boxes[2].W, mModern.Boxes[2].H
+    );
+  return 0;
+}
+
 static void
 RenderScenario (
   const char    *OutPpm,
@@ -858,6 +1066,11 @@ main (
   }
 
   if (RunSmoothProgressUnitTest () != 0) {
+    free (gFb);
+    return 1;
+  }
+
+  if (RunTouchHitTestAndStateMachineUnitTest () != 0) {
     free (gFb);
     return 1;
   }

@@ -1,0 +1,44 @@
+## @file
+#  Xiaomi Pad 6S Pro (sheng) Novatek NT36532E UEFI Touchscreen DXE Driver.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = ShengTouchDxe
+  FILE_GUID                      = 7D4A2E81-5F3C-4B9E-A612-8C0E4D91B735
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = ShengTouchDxeEntry
+
+[Sources]
+  ShengTouchDxe.c
+  ShengTouchCore.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DevicePathLib
+  MemoryAllocationLib
+  PrintLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+  UefiRuntimeServicesTableLib
+
+[Protocols]
+  gEfiAbsolutePointerProtocolGuid               ## SOMETIMES_PRODUCES
+  gEfiDevicePathProtocolGuid                    ## SOMETIMES_PRODUCES
+  gEfiSimpleFileSystemProtocolGuid              ## CONSUMES
+
+[Guids]
+  gEfiEventExitBootServicesGuid                 ## CONSUMES
+  gEfiFileInfoGuid                              ## CONSUMES
+
+[Depex]
+  gEfiTimerArchProtocolGuid AND gEfiVariableArchProtocolGuid AND gEfiVariableWriteArchProtocolGuid

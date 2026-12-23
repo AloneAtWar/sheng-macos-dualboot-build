@@ -3352,7 +3352,7 @@ UniXNUUiModernDrawStatus (
       UnicodeSPrint (
         Formatted,
         sizeof (Formatted),
-        L"Vol +/- or Arrows: Select   \x00B7   Power / Enter: Boot   \x00B7   1-%u: Quick Boot   \x00B7   Esc: Pause",
+        L"Touch / Vol +/- / Arrows: Select   \x00B7   Tap again / Enter: Boot   \x00B7   1-%u: Quick Boot   \x00B7   Esc: Pause",
         (UINT32)MaxKey
         );
       Display = Formatted;
@@ -3444,4 +3444,41 @@ UniXNUUiModernDrawStatus (
       CommitTile (Ui, Tile, 0U, mModern.NoticeY, Ui->Width, mModern.NoticeH);
     }
   }
+}
+
+INTN
+UniXNUUiModernHitTest (
+  IN UNIXNU_UI            *Ui,
+  IN CONST UNIXNU_CONFIG  *Config,
+  IN UINTN                X,
+  IN UINTN                Y
+  )
+{
+  UINTN  Count;
+  UINTN  Index;
+
+  if ((Ui == NULL) || (Ui->Mode != UniXNUUiGraphics) || (Config == NULL)) {
+    return -1;
+  }
+
+  Count = MIN (mModern.EntryCount, Config->EntryCount);
+  if (Count > MODERN_MAX_ENTRIES) {
+    Count = MODERN_MAX_ENTRIES;
+  }
+
+  for (Index = 0; Index < Count; Index++) {
+    CONST MODERN_ENTRY_BOX  *Box = &mModern.Boxes[Index];
+
+    if ((Box->W == 0U) || (Box->H == 0U)) {
+      continue;
+    }
+
+    if ((X >= (UINTN)Box->X) && (X < (UINTN)Box->X + (UINTN)Box->W) &&
+        (Y >= (UINTN)Box->Y) && (Y < (UINTN)Box->Y + (UINTN)Box->H))
+    {
+      return (INTN)Index;
+    }
+  }
+
+  return -1;
 }

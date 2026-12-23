@@ -223,7 +223,7 @@ def main() -> int:
     ap.add_argument("--mccding", type=Path, required=True)
     args = ap.parse_args()
 
-    # 1. Copy open-source ShengUfsBlockIoDxe & ShengCoverKeyboardDxe into uefi-sheng
+    # 1. Copy open-source ShengUfsBlockIoDxe, ShengCoverKeyboardDxe & ShengTouchDxe into uefi-sheng
     drivers_dst = args.uefi / "Platforms/Xiaomi/shengPkg/Drivers"
     for drv in ("ShengUfsBlockIoDxe", "ShengCoverKeyboardDxe"):
         src_dir = args.mccding / "firmware/drivers" / drv
@@ -234,8 +234,24 @@ def main() -> int:
                 shutil.copyfile(f, dst_dir / f.name)
         print(f"[OK]   Copied {drv} -> {dst_dir}")
 
-    # 2. Wire DXE drivers into sheng.dsc & DXE.inc
+    touch_src = Path(__file__).resolve().parents[1] / "assets" / "touch-dxe"
+    touch_dst = drivers_dst / "ShengTouchDxe"
+    touch_dst.mkdir(parents=True, exist_ok=True)
+    for f in touch_src.iterdir():
+        if f.is_file() and f.suffix in (".c", ".h", ".inf"):
+            shutil.copyfile(f, touch_dst / f.name)
+    print(f"[OK]   Copied ShengTouchDxe -> {touch_dst}")
+
+    # 2. Wire DXE drivers into sheng.dsc & DXE.inc + Silent Boot (zero debug text & zero SI logo)
     dsc = args.uefi / "Platforms/Xiaomi/shengPkg/sheng.dsc"
+    replace_once(
+        dsc,
+        "  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|0",
+        "  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|0\n"
+        "  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x00000000\n"
+        "  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut|0",
+        "sheng.dsc silent boot (PcdDebugPrintErrorLevel=0, PcdPlatformBootTimeOut=0)",
+    )
     replace_once(
         dsc,
         "  UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf",
@@ -247,8 +263,9 @@ def main() -> int:
         dsc,
         "  shengPkg/Drivers/ShengKeyInputDxe/ShengKeyInputDxe.inf",
         "  shengPkg/Drivers/ShengKeyInputDxe/ShengKeyInputDxe.inf\n"
-        "  shengPkg/Drivers/ShengCoverKeyboardDxe/ShengCoverKeyboardDxe.inf",
-        "sheng.dsc add ShengCoverKeyboardDxe",
+        "  shengPkg/Drivers/ShengCoverKeyboardDxe/ShengCoverKeyboardDxe.inf\n"
+        "  shengPkg/Drivers/ShengTouchDxe/ShengTouchDxe.inf",
+        "sheng.dsc add ShengCoverKeyboardDxe & ShengTouchDxe",
     )
 
     dxe_inc = args.uefi / "Platforms/Xiaomi/shengPkg/Include/DXE.inc"
@@ -263,8 +280,111 @@ def main() -> int:
         dxe_inc,
         "  INF shengPkg/Drivers/ShengKeyInputDxe/ShengKeyInputDxe.inf",
         "  INF shengPkg/Drivers/ShengKeyInputDxe/ShengKeyInputDxe.inf\n"
-        "  INF shengPkg/Drivers/ShengCoverKeyboardDxe/ShengCoverKeyboardDxe.inf",
-        "DXE.inc add ShengCoverKeyboardDxe",
+        "  INF shengPkg/Drivers/ShengCoverKeyboardDxe/ShengCoverKeyboardDxe.inf\n"
+        "  INF shengPkg/Drivers/ShengTouchDxe/ShengTouchDxe.inf",
+        "DXE.inc add ShengCoverKeyboardDxe & ShengTouchDxe",
+    )
+
+    # 2a. Silent Boot: suppress FrameBufferSerialPortLib glyph drawing & Silicium BootLogo / combo text
+    fb_serial_c = args.uefi / "Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c"
+    replace_once(
+        fb_serial_c,
+        "}\n\nSTATIC\n"
+        "VOID\n"
+        "LoadGeometry (",
+        "}\n\nVOID\n"
+        "LoadGeometry (",
+        "FrameBufferSerialPortLib make LoadGeometry non-static",
+    )
+    replace_once(
+        fb_serial_c,
+        "UINTN\n"
+        "EFIAPI\n"
+        "SerialPortWrite (\n"
+        "  IN UINT8 *Buffer,\n"
+        "  IN UINTN  NumberOfBytes)\n"
+        "{\n"
+        "  EFI_STATUS           Status;\n"
+        "  EFI_PHYSICAL_ADDRESS FbBase;\n"
+        "  UINT64               FbLength;\n\n"
+        "  // Get Frame Buffer Memory\n"
+        "  Status = GetFrameBufferMemory (&FbBase, &FbLength);\n"
+        "  if (EFI_ERROR (Status)) {\n"
+        "    return 0;\n"
+        "  }\n\n"
+        "  // Use the Geometry of the Frame Buffer that is really scanned out\n"
+        "  LoadGeometry (FbBase, FbLength);\n\n"
+        "  // Get Interrupts State\n"
+        "  BOOLEAN InterruptState = ArmGetInterruptState ();\n\n"
+        "  // Disable Interrupts\n"
+        "  if (InterruptState) {\n"
+        "    ArmDisableInterrupts ();\n"
+        "  }\n\n"
+        "  // Write Debug Message to Frame Buffer\n"
+        "  for (UINTN i = 0; i < NumberOfBytes; i++) {\n"
+        "    WriteFrameBuffer (FbBase, FbLength, *Buffer++);\n"
+        "  }\n\n"
+        "  // Enable Interrupts\n"
+        "  if (InterruptState) {\n"
+        "    ArmEnableInterrupts ();\n"
+        "  }\n\n"
+        "  // Flush Frame Buffer\n"
+        "  WriteBackInvalidateDataCacheRange ((VOID *)mFbGeometry.Base, (UINTN)FB_PITCH * FB_HEIGHT);\n\n"
+        "  return NumberOfBytes;\n"
+        "}",
+        "UINTN\n"
+        "EFIAPI\n"
+        "SerialPortWrite (\n"
+        "  IN UINT8 *Buffer,\n"
+        "  IN UINTN  NumberOfBytes)\n"
+        "{\n"
+        "  (VOID)Buffer;\n"
+        "  return NumberOfBytes;\n"
+        "}",
+        "FrameBufferSerialPortLib silence framebuffer debug text",
+    )
+
+    bm_c = args.uefi / "Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c"
+    replace_once(
+        bm_c,
+        "  // Display Boot Logo\n"
+        "  Status = DisplayBootGraphic (BG_SYSTEM_LOGO);\n"
+        "  if (EFI_ERROR (Status)) {\n"
+        "    DEBUG ((EFI_D_ERROR, \"%a: Failed to Display Boot Logo! Status = %r\\n\", __FUNCTION__, Status));\n"
+        "  }",
+        "  // Silent Boot: skip Project Silicium SI BootLogo splash.",
+        "BootManager.c suppress SI BootLogo splash",
+    )
+    replace_once(
+        bm_c,
+        "VOID\n"
+        "EFIAPI\n"
+        "PlatformBootManagerWaitCallback (IN UINT16 TimeoutRemain)\n"
+        "{\n"
+        "  EFI_GRAPHICS_OUTPUT_BLT_PIXEL Color;\n\n"
+        "  // Verify Combo Message Position\n"
+        "  if (XPos == 0 && YPos == 0) {\n"
+        "    return;\n"
+        "  }\n\n"
+        "  // Get Timeout Time\n"
+        "  UINT16 Timeout = PcdGet16 (PcdPlatformBootTimeOut);\n\n"
+        "  // Check Remaining Timeout\n"
+        "  if (TimeoutRemain == Timeout || TimeoutRemain == 0) {\n"
+        "    // Set Draw Color\n"
+        "    UINT8 DrawColor = (TimeoutRemain == Timeout) ? 0xFF : 0x00;\n\n"
+        "    // Set GOP Draw Color\n"
+        "    Color.Red = Color.Green = Color.Blue = DrawColor;\n\n"
+        "    // Print Combo Message\n"
+        "    AsciiPrintXY (XPos, YPos, &Color, NULL, ComboMessage);\n"
+        "  }\n"
+        "}",
+        "VOID\n"
+        "EFIAPI\n"
+        "PlatformBootManagerWaitCallback (IN UINT16 TimeoutRemain)\n"
+        "{\n"
+        "  (VOID)TimeoutRemain;\n"
+        "}",
+        "BootManager.c suppress [Volume Up] Boot Manager text",
     )
 
     # 2b. Make SHENG_VENDOR_HW=0 cleanly skip Binaries/sheng in APRIORI.inc and sheng.fdf
@@ -412,9 +532,9 @@ def main() -> int:
         "Boot.c wire UniXNUActionAndroid & UniXNUActionFastboot",
     )
 
-    # 6. Install custom modern UEFI boot menu theme (theme = "modern") & Left/Right navigation
+    # 6. Install custom modern UEFI boot menu theme (theme = "modern"), Left/Right nav & Touch support
     modern_src = Path(__file__).resolve().parents[1] / "assets" / "modern-ui"
-    for fname in ("UiModern.c", "UiModernFont.h", "UiModernIcons.h"):
+    for fname in ("UiModern.c", "UiModernFont.h", "UiModernIcons.h", "UiTouchState.h"):
         shutil.copyfile(modern_src / fname, unilib / fname)
         print(f"[OK]   Copied {fname} -> {unilib / fname}")
 
@@ -424,7 +544,20 @@ def main() -> int:
         "  Ui.c\n  UiModern.c\n  UiOcLike.c\n  Volume.c",
         "UniXNULib.inf add UiModern.c",
     )
+    replace_once(
+        unilib / "UniXNULib.inf",
+        "  gEfiSimpleTextInProtocolGuid      ## SOMETIMES_CONSUMES",
+        "  gEfiAbsolutePointerProtocolGuid   ## SOMETIMES_CONSUMES\n"
+        "  gEfiSimpleTextInProtocolGuid      ## SOMETIMES_CONSUMES",
+        "UniXNULib.inf add gEfiAbsolutePointerProtocolGuid",
+    )
 
+    replace_once(
+        unilib / "Internal.h",
+        "#include <Protocol/SimpleTextIn.h>",
+        "#include <Protocol/AbsolutePointer.h>\n#include <Protocol/SimpleTextIn.h>",
+        "Internal.h include Protocol/AbsolutePointer.h",
+    )
     replace_once(
         unilib / "Internal.h",
         "typedef enum {\n  UniXNUThemeDefault,\n  UniXNUThemeOcLike\n} UNIXNU_THEME;",
@@ -440,8 +573,10 @@ def main() -> int:
         "VOID\nUniXNUUiModernDrawEntry (\n  IN UNIXNU_UI      *Ui,\n  IN UNIXNU_CONFIG  *Config,\n  IN UINTN          Index,\n  IN BOOLEAN        Selected\n  );\n\n"
         "VOID\nUniXNUUiModernDrawStatus (\n  IN UNIXNU_UI      *Ui,\n  IN UINTN          Line,\n  IN CONST CHAR16   *Text\n  );\n\n"
         "VOID\nUniXNUUiModernUpdateProgress (\n  IN UNIXNU_UI            *Ui,\n  IN CONST UNIXNU_CONFIG  *Config,\n  IN UINTN                TargetIndex,\n  IN INTN                 RemainingMs,\n  IN INTN                 TotalMs\n  );\n\n"
-        "VOID\nUniXNUUiUpdateProgress (\n  IN UNIXNU_UI            *Ui,\n  IN CONST UNIXNU_CONFIG  *Config,\n  IN UINTN                TargetIndex,\n  IN INTN                 RemainingMs,\n  IN INTN                 TotalMs\n  );",
-        "Internal.h declare UniXNUUiModern* & UniXNUUiUpdateProgress functions",
+        "INTN\nUniXNUUiModernHitTest (\n  IN UNIXNU_UI            *Ui,\n  IN CONST UNIXNU_CONFIG  *Config,\n  IN UINTN                X,\n  IN UINTN                Y\n  );\n\n"
+        "VOID\nUniXNUUiUpdateProgress (\n  IN UNIXNU_UI            *Ui,\n  IN CONST UNIXNU_CONFIG  *Config,\n  IN UINTN                TargetIndex,\n  IN INTN                 RemainingMs,\n  IN INTN                 TotalMs\n  );\n\n"
+        "INTN\nUniXNUUiHitTest (\n  IN UNIXNU_UI            *Ui,\n  IN CONST UNIXNU_CONFIG  *Config,\n  IN UINTN                X,\n  IN UINTN                Y\n  );",
+        "Internal.h declare UniXNUUiModern*, UniXNUUiUpdateProgress & UniXNUUiHitTest functions",
     )
 
     replace_once(
@@ -468,12 +603,15 @@ def main() -> int:
         "      if (Ui->Theme == UniXNUThemeOcLike) {\n"
         "        UniXNUUiOcLikeInit (Config, Ui);\n"
         "      } else if (Ui->Portrait) {",
+        "      if (gST->ConOut != NULL) {\n"
+        "        gST->ConOut->EnableCursor (gST->ConOut, FALSE);\n"
+        "      }\n\n"
         "      if (Ui->Theme == UniXNUThemeModern) {\n"
         "        UniXNUUiModernInit (Config, Ui);\n"
         "      } else if (Ui->Theme == UniXNUThemeOcLike) {\n"
         "        UniXNUUiOcLikeInit (Config, Ui);\n"
         "      } else if (Ui->Portrait) {",
-        "Ui.c dispatch UniXNUUiModernInit",
+        "Ui.c disable ConOut cursor & dispatch UniXNUUiModernInit",
     )
     replace_once(
         unilib / "Ui.c",
@@ -552,15 +690,169 @@ def main() -> int:
         "  if (Ui->Theme == UniXNUThemeModern) {\n"
         "    UniXNUUiModernUpdateProgress (Ui, Config, TargetIndex, RemainingMs, TotalMs);\n"
         "  }\n"
+        "}\n\n"
+        "INTN\n"
+        "UniXNUUiHitTest (\n"
+        "  IN UNIXNU_UI            *Ui,\n"
+        "  IN CONST UNIXNU_CONFIG  *Config,\n"
+        "  IN UINTN                X,\n"
+        "  IN UINTN                Y\n"
+        "  )\n"
+        "{\n"
+        "  if ((Ui == NULL) || (Ui->Mode != UniXNUUiGraphics)) {\n"
+        "    return -1;\n"
+        "  }\n\n"
+        "  if (Ui->Theme == UniXNUThemeModern) {\n"
+        "    return UniXNUUiModernHitTest (Ui, Config, X, Y);\n"
+        "  }\n\n"
+        "  return -1;\n"
         "}",
-        "Ui.c add UniXNUUiUpdateProgress",
+        "Ui.c add UniXNUUiUpdateProgress & UniXNUUiHitTest",
     )
 
+    replace_once(
+        unilib / "Menu.c",
+        "#include \"Internal.h\"\n",
+        "#include \"Internal.h\"\n#include \"UiTouchState.h\"\n",
+        "Menu.c include UiTouchState.h",
+    )
     replace_once(
         unilib / "Menu.c",
         "#define TICK_MS             100",
         "#define TICK_MS             20",
         "Menu.c raise timer refresh to 50 FPS (20 ms)",
+    )
+    replace_once(
+        unilib / "Menu.c",
+        "STATIC\n"
+        "UINTN\n"
+        "CountInputDevices (\n"
+        "  VOID\n"
+        "  )\n"
+        "{\n"
+        "  EFI_STATUS  Status;\n"
+        "  EFI_HANDLE  *Handles;\n"
+        "  UINTN       Count;\n"
+        "  UINTN       Index;\n"
+        "  UINTN       Physical;\n"
+        "  VOID        *Path;\n\n"
+        "  if (gST->ConIn == NULL) {\n"
+        "    return 0;\n"
+        "  }\n\n"
+        "  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleTextInProtocolGuid, NULL, &Count, &Handles);\n"
+        "  if (EFI_ERROR (Status)) {\n"
+        "    return 0;\n"
+        "  }\n\n"
+        "  Physical = 0;\n"
+        "  for (Index = 0; Index < Count; Index++) {\n"
+        "    if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiDevicePathProtocolGuid, &Path))) {\n"
+        "      Physical++;\n"
+        "    }\n"
+        "  }\n\n"
+        "  FreePool (Handles);\n"
+        "  return Physical;\n"
+        "}",
+        "STATIC\n"
+        "UINTN\n"
+        "CountInputDevices (\n"
+        "  VOID\n"
+        "  )\n"
+        "{\n"
+        "  EFI_STATUS  Status;\n"
+        "  EFI_HANDLE  *Handles;\n"
+        "  UINTN       Count;\n"
+        "  UINTN       Index;\n"
+        "  UINTN       Physical;\n"
+        "  VOID        *Path;\n\n"
+        "  Physical = 0;\n"
+        "  if (gST->ConIn != NULL) {\n"
+        "    Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleTextInProtocolGuid, NULL, &Count, &Handles);\n"
+        "    if (!EFI_ERROR (Status)) {\n"
+        "      for (Index = 0; Index < Count; Index++) {\n"
+        "        if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiDevicePathProtocolGuid, &Path))) {\n"
+        "          Physical++;\n"
+        "        }\n"
+        "      }\n\n"
+        "      FreePool (Handles);\n"
+        "    }\n"
+        "  }\n\n"
+        "  Handles = NULL;\n"
+        "  Count   = 0;\n"
+        "  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiAbsolutePointerProtocolGuid, NULL, &Count, &Handles))) {\n"
+        "    Physical += Count;\n"
+        "    FreePool (Handles);\n"
+        "  }\n\n"
+        "  return Physical;\n"
+        "}\n\n"
+        "STATIC\n"
+        "EFI_ABSOLUTE_POINTER_PROTOCOL *\n"
+        "LocateTouchPointer (\n"
+        "  VOID\n"
+        "  )\n"
+        "{\n"
+        "  EFI_HANDLE                     *Handles;\n"
+        "  UINTN                          Count;\n"
+        "  UINTN                          Index;\n"
+        "  EFI_ABSOLUTE_POINTER_PROTOCOL  *AbsPtr;\n"
+        "  EFI_ABSOLUTE_POINTER_PROTOCOL  *Found;\n\n"
+        "  Handles = NULL;\n"
+        "  Count   = 0;\n"
+        "  Found   = NULL;\n"
+        "  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiAbsolutePointerProtocolGuid, NULL, &Count, &Handles))) {\n"
+        "    return NULL;\n"
+        "  }\n\n"
+        "  for (Index = 0; Index < Count; Index++) {\n"
+        "    AbsPtr = NULL;\n"
+        "    if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiAbsolutePointerProtocolGuid, (VOID **)&AbsPtr)) &&\n"
+        "        (AbsPtr != NULL) && (AbsPtr->GetState != NULL) && (AbsPtr->Mode != NULL) &&\n"
+        "        (AbsPtr->Mode->AbsoluteMaxX > AbsPtr->Mode->AbsoluteMinX) &&\n"
+        "        (AbsPtr->Mode->AbsoluteMaxY > AbsPtr->Mode->AbsoluteMinY))\n"
+        "    {\n"
+        "      Found = AbsPtr;\n"
+        "      break;\n"
+        "    }\n"
+        "  }\n\n"
+        "  FreePool (Handles);\n"
+        "  if ((Found != NULL) && (Found->Reset != NULL)) {\n"
+        "    (VOID)Found->Reset (Found, FALSE);\n"
+        "  }\n\n"
+        "  return Found;\n"
+        "}\n\n"
+        "STATIC\n"
+        "BOOLEAN\n"
+        "MapAbsoluteToScreen (\n"
+        "  IN  CONST UNIXNU_UI                  *Ui,\n"
+        "  IN  CONST EFI_ABSOLUTE_POINTER_MODE  *Mode,\n"
+        "  IN  CONST EFI_ABSOLUTE_POINTER_STATE *State,\n"
+        "  OUT UINTN                            *ScreenX,\n"
+        "  OUT UINTN                            *ScreenY\n"
+        "  )\n"
+        "{\n"
+        "  UINT64  SpanX;\n"
+        "  UINT64  SpanY;\n"
+        "  UINT64  RelX;\n"
+        "  UINT64  RelY;\n\n"
+        "  if ((Ui == NULL) || (Mode == NULL) || (State == NULL) || (Ui->Width == 0U) || (Ui->Height == 0U)) {\n"
+        "    return FALSE;\n"
+        "  }\n\n"
+        "  SpanX = (Mode->AbsoluteMaxX > Mode->AbsoluteMinX) ? (Mode->AbsoluteMaxX - Mode->AbsoluteMinX) : 0ULL;\n"
+        "  SpanY = (Mode->AbsoluteMaxY > Mode->AbsoluteMinY) ? (Mode->AbsoluteMaxY - Mode->AbsoluteMinY) : 0ULL;\n"
+        "  if ((SpanX == 0ULL) || (SpanY == 0ULL)) {\n"
+        "    return FALSE;\n"
+        "  }\n\n"
+        "  RelX = (State->CurrentX > Mode->AbsoluteMinX) ? (State->CurrentX - Mode->AbsoluteMinX) : 0ULL;\n"
+        "  RelY = (State->CurrentY > Mode->AbsoluteMinY) ? (State->CurrentY - Mode->AbsoluteMinY) : 0ULL;\n"
+        "  if (RelX >= SpanX) {\n"
+        "    RelX = SpanX - 1ULL;\n"
+        "  }\n\n"
+        "  if (RelY >= SpanY) {\n"
+        "    RelY = SpanY - 1ULL;\n"
+        "  }\n\n"
+        "  *ScreenX = (UINTN)((RelX * (UINT64)Ui->Width) / SpanX);\n"
+        "  *ScreenY = (UINTN)((RelY * (UINT64)Ui->Height) / SpanY);\n"
+        "  return TRUE;\n"
+        "}",
+        "Menu.c count AbsolutePointer input devices & add touch helpers",
     )
     replace_once(
         unilib / "Menu.c",
@@ -640,6 +932,16 @@ def main() -> int:
     )
     replace_once(
         unilib / "Menu.c",
+        "  EFI_EVENT      Events[2];",
+        "  EFI_EVENT                      Events[3];\n"
+        "  EFI_ABSOLUTE_POINTER_PROTOCOL  *AbsPtr;\n"
+        "  UINTN                          ConInEventIdx;\n"
+        "  UINTN                          TouchEventIdx;\n"
+        "  UNIXNU_TOUCH_TAP_STATE         TouchTap;",
+        "Menu.c add AbsolutePointer event & tap state locals",
+    )
+    replace_once(
+        unilib / "Menu.c",
         "  BOOLEAN        UserActive;\n"
         "  INTN           RemainingMs;\n"
         "  UINTN          RotateMs;\n"
@@ -665,6 +967,29 @@ def main() -> int:
         "  CountdownTarget = Config->DefaultIndex;\n"
         "  RotateMs        = Config->RotateSeconds * 1000;",
         "Menu.c initialize AllowAutoReset, TotalMs & CountdownTarget",
+    )
+    replace_once(
+        unilib / "Menu.c",
+        "  EventCount = 0;\n"
+        "  Events[EventCount++] = Timer;\n"
+        "  if (gST->ConIn != NULL) {\n"
+        "    Events[EventCount++] = gST->ConIn->WaitForKey;\n"
+        "  }",
+        "  AbsPtr        = LocateTouchPointer ();\n"
+        "  ConInEventIdx = (UINTN)-1;\n"
+        "  TouchEventIdx = (UINTN)-1;\n"
+        "  UniXNUTouchInit (&TouchTap);\n\n"
+        "  EventCount = 0;\n"
+        "  Events[EventCount++] = Timer;\n"
+        "  if (gST->ConIn != NULL) {\n"
+        "    ConInEventIdx        = EventCount;\n"
+        "    Events[EventCount++] = gST->ConIn->WaitForKey;\n"
+        "  }\n\n"
+        "  if ((AbsPtr != NULL) && (AbsPtr->WaitForInput != NULL)) {\n"
+        "    TouchEventIdx        = EventCount;\n"
+        "    Events[EventCount++] = AbsPtr->WaitForInput;\n"
+        "  }",
+        "Menu.c register AbsolutePointer WaitForInput event",
     )
     replace_once(
         unilib / "Menu.c",
@@ -756,6 +1081,7 @@ def main() -> int:
         "    }\n\n"
         "    Previous = Selected;\n"
         "    if (Signaled == 0) {\n"
+        "      UniXNUTouchTick (&TouchTap, TICK_MS);\n\n"
         "      if (RemainingMs > 0) {\n"
         "        RemainingMs -= TICK_MS;\n"
         "        if (RemainingMs <= 0) {\n"
@@ -772,7 +1098,7 @@ def main() -> int:
         "          Selected    = (Selected + 1) % Count;\n"
         "        }\n"
         "      }\n"
-        "    } else {\n"
+        "    } else if (Signaled == ConInEventIdx) {\n"
         "      BOOLEAN  NavKey;\n\n"
         "      if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {\n"
         "        continue;\n"
@@ -836,6 +1162,54 @@ def main() -> int:
         "        }\n"
         "      }\n"
         "    }\n\n"
+        "    if ((AbsPtr != NULL) && ((Signaled == 0) || (Signaled == TouchEventIdx))) {\n"
+        "      EFI_ABSOLUTE_POINTER_STATE  TouchState;\n"
+        "      BOOLEAN                     TouchBoot = FALSE;\n\n"
+        "      while (!EFI_ERROR (AbsPtr->GetState (AbsPtr, &TouchState))) {\n"
+        "        UINTN                Tx = 0;\n"
+        "        UINTN                Ty = 0;\n"
+        "        INTN                 Hit;\n"
+        "        BOOLEAN              IsDown;\n"
+        "        UINTN                Target;\n"
+        "        UNIXNU_TOUCH_ACTION  Act;\n\n"
+        "        if (!MapAbsoluteToScreen (Ui, AbsPtr->Mode, &TouchState, &Tx, &Ty)) {\n"
+        "          continue;\n"
+        "        }\n\n"
+        "        IsDown = ((TouchState.ActiveButtons & EFI_ABSP_TouchActive) != 0U);\n"
+        "        Hit    = UniXNUUiHitTest (Ui, Config, Tx, Ty);\n"
+        "        Target = Selected;\n"
+        "        Act    = UniXNUTouchStep (&TouchTap, IsDown, Hit, Selected, Count, &Target);\n"
+        "        if (Act == UniXNUTouchSelect) {\n"
+        "          UserActive = TRUE;\n"
+        "          Selected   = Target;\n"
+        "          if (AllowAutoReset && !ExplicitPaused && IsAutoBootOsEntry (&Config->Entries[Selected])) {\n"
+        "            CountdownTarget = Selected;\n"
+        "            RemainingMs     = TotalMs;\n"
+        "            LastShownSecond = -2;\n"
+        "          } else if (RemainingMs >= 0) {\n"
+        "            RemainingMs     = -1;\n"
+        "            LastShownSecond = -2;\n"
+        "          }\n"
+        "        } else if (Act == UniXNUTouchBoot) {\n"
+        "          UserActive = TRUE;\n"
+        "          Selected   = Target;\n"
+        "          UniXNULog (\"menu: touch boot %u\", (UINT32)Selected);\n"
+        "          TouchBoot = TRUE;\n"
+        "          break;\n"
+        "        } else if (Act == UniXNUTouchPause) {\n"
+        "          if (!UserActive) {\n"
+        "            UserActive = TRUE;\n"
+        "            Selected   = Config->DefaultIndex;\n"
+        "          }\n\n"
+        "          ExplicitPaused  = TRUE;\n"
+        "          RemainingMs     = -1;\n"
+        "          LastShownSecond = -2;\n"
+        "        }\n"
+        "      }\n\n"
+        "      if (TouchBoot) {\n"
+        "        break;\n"
+        "      }\n"
+        "    }\n\n"
         "    if (Selected != Previous) {\n"
         "      UniXNUUiDrawEntry (Ui, Config, Previous, FALSE);\n"
         "      UniXNUUiDrawEntry (Ui, Config, Selected, TRUE);\n"
@@ -844,7 +1218,7 @@ def main() -> int:
         "      UniXNUUiUpdateProgress (Ui, Config, Selected, -1, 0);\n"
         "    }\n"
         "  }",
-        "Menu.c follow selected OS with 8s countdown reset, utility pause, Esc pause & Left/Right nav",
+        "Menu.c follow selected OS with 8s countdown reset, utility pause, Esc pause, Left/Right nav & touch",
     )
 
     print("ALL UEFI dual-boot patches applied cleanly!")
