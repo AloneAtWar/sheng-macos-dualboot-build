@@ -2074,7 +2074,6 @@ DrawProgressBarFp (
 
 typedef enum {
   ModernCardIndNone,
-  ModernCardIndPaused,
   ModernCardIndProgress
 } MODERN_CARD_INDICATOR;
 
@@ -2177,17 +2176,6 @@ BlitCardIndicator (
 
   if (Mode == ModernCardIndProgress) {
     DrawProgressBarFp (Tile, Sw, Sh, BarX - (INT32)Sx, BarY - (INT32)Sy, BarW, BarH, FillW256);
-  } else if (Mode == ModernCardIndPaused) {
-    INT32  IndW;
-    INT32  IndH;
-    INT32  IndX;
-    INT32  IndY;
-
-    IndW = (INT32)ModernScale (84U);
-    IndH = (INT32)ModernScale (5U);
-    IndX = (INT32)Box->X + ((INT32)Box->W - IndW) / 2 - (INT32)Sx;
-    IndY = (INT32)Box->Y + (INT32)Box->H - (INT32)ModernScale (46U) - (INT32)Sy;
-    DrawSdfPill (Tile, Sw, Sh, IndX, IndY, IndW, IndH, IndH / 2, mColAccent, 245U, mColAccentHi, 100U, 256);
   }
 
   Ui->Gop->Blt (Ui->Gop, Tile, EfiBltBufferToVideo, 0, 0, Sx, Sy, Sw, Sh, 0);
@@ -2417,30 +2405,20 @@ RenderHeroCard (
     );
 
   //
-  // Bottom accent indicator:
-  //   - Slim animated 50 FPS center-converging progress bar on the active countdown card
-  //   - Subtle centered luminous accent pill on the active card when paused
+  // Bottom countdown progress bar:
+  //   - Rendered ONLY while the auto-boot countdown is actively running on this card.
+  //   - Completely omitted when paused or after any manual selection (clean glass card).
   //
   if (mModern.CountdownActive && (Index == mModern.CountdownIndex) &&
-      (mModern.HasPreciseProgress || (mModern.ActiveCountdownSec >= 0)))
+      (mModern.ProgressRemainingMs > 0) && (mModern.ProgressTotalMs > 0))
   {
     INT32  BarInset;
     INT32  BarH;
-    INTN   RemainMs;
-    INTN   TotMs;
     INT32  FillW256;
 
     BarInset = (INT32)ModernScale (64U);
     BarH     = (INT32)ModernScale (6U);
-    if (mModern.HasPreciseProgress) {
-      RemainMs = mModern.ProgressRemainingMs;
-      TotMs    = mModern.ProgressTotalMs;
-    } else {
-      RemainMs = mModern.ActiveCountdownSec * 1000;
-      TotMs    = (INTN)((mModern.TotalTimeoutSec > 0U) ? mModern.TotalTimeoutSec : 1U) * 1000;
-    }
-
-    FillW256 = ComputeProgressFill256 (Cw - BarInset * 2, RemainMs, TotMs);
+    FillW256 = ComputeProgressFill256 (Cw - BarInset * 2, mModern.ProgressRemainingMs, mModern.ProgressTotalMs);
     DrawProgressBarFp (
       Tile,
       Tw,
@@ -2452,27 +2430,6 @@ RenderHeroCard (
       FillW256
       );
     mModern.LastCardFill256 = FillW256;
-  } else if (Selected) {
-    INT32  IndW;
-    INT32  IndH;
-
-    IndW = (INT32)ModernScale (84U);
-    IndH = (INT32)ModernScale (5U);
-    DrawSdfPill (
-      Tile,
-      Tw,
-      Th,
-      Cx + (Cw - IndW) / 2,
-      Cy + Ch - (INT32)ModernScale (46U),
-      IndW,
-      IndH,
-      IndH / 2,
-      mColAccent,
-      245U,
-      mColAccentHi,
-      100U,
-      256
-      );
   }
 
   CommitTile (Ui, Tile, Tx, Ty, Tw, Th);
@@ -3078,12 +3035,7 @@ UniXNUUiModernUpdateProgress (
         (PrevIndex < MODERN_MAX_ENTRIES) &&
         mModern.Boxes[PrevIndex].IsHero)
     {
-      BlitCardIndicator (
-        Ui,
-        PrevIndex,
-        mModern.Boxes[PrevIndex].Selected ? ModernCardIndPaused : ModernCardIndNone,
-        0
-        );
+      BlitCardIndicator (Ui, PrevIndex, ModernCardIndNone, 0);
     }
 
     return;
@@ -3107,12 +3059,7 @@ UniXNUUiModernUpdateProgress (
       (PrevIndex < MODERN_MAX_ENTRIES) &&
       mModern.Boxes[PrevIndex].IsHero)
   {
-    BlitCardIndicator (
-      Ui,
-      PrevIndex,
-      mModern.Boxes[PrevIndex].Selected ? ModernCardIndPaused : ModernCardIndNone,
-      0
-      );
+    BlitCardIndicator (Ui, PrevIndex, ModernCardIndNone, 0);
   }
 
   mModern.CountdownActive     = TRUE;
@@ -3279,12 +3226,7 @@ UniXNUUiModernDrawStatus (
         BlitCardIndicator (Ui, mModern.CountdownIndex, ModernCardIndProgress, CardFill256);
         mModern.LastCardFill256 = CardFill256;
       } else {
-        BlitCardIndicator (
-          Ui,
-          mModern.CountdownIndex,
-          mModern.Boxes[mModern.CountdownIndex].Selected ? ModernCardIndPaused : ModernCardIndNone,
-          0
-          );
+        BlitCardIndicator (Ui, mModern.CountdownIndex, ModernCardIndNone, 0);
       }
     }
 

@@ -585,6 +585,82 @@ VerifySingleCardCountdownSweep (
   return 0;
 }
 
+static UINT32
+MaxCardBottomDiffVsPureGlass (
+  IN UINTN    Index,
+  IN BOOLEAN  Selected
+  )
+{
+  CONST MODERN_ENTRY_BOX         *Box;
+  INT32                          BarInset;
+  INT32                          BarW;
+  INT32                          BarH;
+  INT32                          BarX;
+  INT32                          BarY;
+  UINT32                         Sx;
+  UINT32                         Sy;
+  UINT32                         Sw;
+  UINT32                         Sh;
+  UINT32                         SurfAlpha;
+  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  SurfTop;
+  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  SurfBot;
+  UINT32                         Row;
+  UINT32                         Col;
+  UINT32                         MaxDiff;
+
+  Box       = &mModern.Boxes[Index];
+  BarInset  = (INT32)ModernScale (64U);
+  BarH      = (INT32)ModernScale (6U);
+  BarW      = (INT32)Box->W - BarInset * 2;
+  BarX      = (INT32)Box->X + BarInset;
+  BarY      = (INT32)Box->Y + (INT32)Box->H - (INT32)ModernScale (48U);
+  Sx        = (UINT32)(BarX - 2);
+  Sy        = (UINT32)(BarY - 2);
+  Sw        = (UINT32)(BarW + 4);
+  Sh        = (UINT32)(BarH + 4 + (INT32)ModernScale (3U));
+  SurfAlpha = Selected ? 234U : 210U;
+  SurfBot   = Selected ? mColCardOn : mColCardOff;
+  SurfTop   = Selected ? mColCardOnTop : MODERN_PX (0x18, 0x20, 0x2E);
+  MaxDiff   = 0U;
+
+  for (Row = 0U; Row < Sh; Row++) {
+    INT32                          RelY;
+    UINT32                         GradT;
+    EFI_GRAPHICS_OUTPUT_BLT_PIXEL  RowSurf;
+
+    RelY = (INT32)(Sy + Row) - (INT32)Box->Y;
+    if (RelY <= 0) {
+      GradT = 0U;
+    } else if (RelY >= (INT32)Box->H) {
+      GradT = 256U;
+    } else {
+      GradT = (UINT32)((RelY * 256) / (INT32)Box->H);
+    }
+
+    RowSurf = LerpPixel (SurfTop, SurfBot, GradT);
+    for (Col = 0U; Col < Sw; Col++) {
+      EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Bg;
+      EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Expect;
+      EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Actual;
+      UINT32                         Dr;
+      UINT32                         Dg;
+      UINT32                         Db;
+
+      Bg     = mModern.BgBuf[(UINTN)(Sy + Row) * FB_W + (Sx + Col)];
+      Expect = BlendPixel (Bg, RowSurf, SurfAlpha);
+      Actual = gFb[(UINTN)(Sy + Row) * FB_W + (Sx + Col)];
+      Dr     = (Actual.Red > Expect.Red) ? (Actual.Red - Expect.Red) : (Expect.Red - Actual.Red);
+      Dg     = (Actual.Green > Expect.Green) ? (Actual.Green - Expect.Green) : (Expect.Green - Actual.Green);
+      Db     = (Actual.Blue > Expect.Blue) ? (Actual.Blue - Expect.Blue) : (Expect.Blue - Actual.Blue);
+      if (Dr > MaxDiff) MaxDiff = Dr;
+      if (Dg > MaxDiff) MaxDiff = Dg;
+      if (Db > MaxDiff) MaxDiff = Db;
+    }
+  }
+
+  return MaxDiff;
+}
+
 static int
 RunSmoothProgressUnitTest (
   void
@@ -608,8 +684,6 @@ RunSmoothProgressUnitTest (
   UINT32                         Card1BarW;
   UINT32                         Card1BarH;
   UINT32                         W0;
-  UINT32                         L0;
-  UINT32                         R0;
   UINT64                         S0;
   UINT32                         W1;
   UINT64                         S1;
@@ -618,7 +692,6 @@ RunSmoothProgressUnitTest (
 
   static CHAR16  StatusHint[]    = L"Up/Down: select    Enter: boot    1-9: boot entry    Esc: stop timer";
   static CHAR16  StatusPaused[]  = L"Select an entry";
-  static CHAR16  StatusMac8[]    = L"Booting macOS 27.3 in 8 s";
   static CHAR16  StatusHyper8[]  = L"Booting HyperOS 3 in 8 s";
   static CHAR16  StatusHyper5[]  = L"Booting HyperOS 3 in 5 s";
 
@@ -649,105 +722,88 @@ RunSmoothProgressUnitTest (
   Card1BarY = mModern.Boxes[1].Y + mModern.Boxes[1].H - ModernScale (48U);
 
   //
-  // 1. Default HyperOS 3 card 401-frame single-bar sweep + top bar absence check.
+  // 1. Default HyperOS 3 card 401-frame single-bar 50 FPS symmetric convergence sweep.
   //
   if (VerifySingleCardCountdownSweep (&Ui, &Config, Entries, 0U, "HyperOS 3") != 0) {
     return 1;
   }
 
   //
-  // 2. Switch selection HyperOS 3 (0) -> macOS 27.3 (1) with 8000ms reset.
-  //    Verify HyperOS 3 card has ZERO leftover progress bar pixels (exact match
-  //    vs fresh unselected RenderHeroCard) and macOS 27.3 runs a full 401-frame sweep.
+  // 2. Manual selection HyperOS 3 (0) -> macOS 27.3 (1) permanently stops countdown:
+  //    BOTH HyperOS 3 (unselected) AND macOS 27.3 (selected) must have ZERO progress bar
+  //    and ZERO short blue pill (0-diff vs pure glass card bottom surface).
   //
   UniXNUUiModernUpdateProgress (&Ui, &Config, 0U, 4150, 8000);
+  UniXNUUiModernUpdateProgress (&Ui, &Config, 1U, -1, 0);
   UniXNUUiModernDrawEntry (&Ui, &Config, 0U, FALSE);
   UniXNUUiModernDrawEntry (&Ui, &Config, 1U, TRUE);
-  UniXNUUiModernUpdateProgress (&Ui, &Config, 1U, 8000, 8000);
-  UniXNUUiModernDrawStatus (&Ui, 0, StatusMac8);
-
-  MeasureBarPixels (Card0BarX, Card0BarY, Card0BarW, Card0BarH, &W0, NULL, NULL, &S0);
-  if (W0 != 0U) {
-    fprintf (stderr, "FAIL: HyperOS 3 card still has bar pixels after switching to macOS 27.3 (w=%u)\n", W0);
-    return 1;
-  }
-
-  Snap = (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)malloc ((size_t)FB_W * FB_H * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
-  if (Snap == NULL) {
-    return 1;
-  }
-
-  memcpy (Snap, gFb, (size_t)FB_W * FB_H * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
-  UniXNUUiModernDrawEntry (&Ui, &Config, 0U, FALSE);
-  Diff = MaxRegionDiffVsBuf (Snap, mModern.Boxes[0].X, mModern.Boxes[0].Y, mModern.Boxes[0].W, mModern.Boxes[0].H);
-  free (Snap);
-  if (Diff != 0U) {
-    fprintf (stderr, "FAIL: HyperOS 3 card residue after switching to macOS 27.3 (maxDiff=%u)\n", Diff);
-    return 1;
-  }
-
-  if (VerifySingleCardCountdownSweep (&Ui, &Config, Entries, 1U, "macOS 27.3") != 0) {
-    return 1;
-  }
-
-  //
-  // 3. Switch from macOS 27.3 (1) -> Fastboot utility pill (2):
-  //    countdown pauses cleanly, macOS 27.3 card has ZERO residue, top area clean.
-  //
-  UniXNUUiModernUpdateProgress (&Ui, &Config, 1U, 5000, 8000);
-  UniXNUUiModernDrawEntry (&Ui, &Config, 1U, FALSE);
-  UniXNUUiModernDrawEntry (&Ui, &Config, 2U, TRUE);
-  UniXNUUiModernUpdateProgress (&Ui, &Config, 2U, -1, 0);
   UniXNUUiModernDrawStatus (&Ui, 0, StatusPaused);
 
+  MeasureBarPixels (Card0BarX, Card0BarY, Card0BarW, Card0BarH, &W0, NULL, NULL, &S0);
   MeasureBarPixels (Card1BarX, Card1BarY, Card1BarW, Card1BarH, &W1, NULL, NULL, &S1);
-  if (W1 != 0U) {
-    fprintf (stderr, "FAIL: macOS 27.3 card still has indicator after switching to Fastboot (w=%u)\n", W1);
+  if ((W0 != 0U) || (W1 != 0U)) {
+    fprintf (stderr, "FAIL: unexpected bar/pill pixels after manual switch to macOS (w0=%u w1=%u)\n", W0, W1);
     return 1;
   }
 
-  Snap = (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)malloc ((size_t)FB_W * FB_H * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
-  if (Snap == NULL) {
+  Diff = MaxCardBottomDiffVsPureGlass (0U, FALSE);
+  if (Diff != 0U) {
+    fprintf (stderr, "FAIL: HyperOS 3 bottom not pure glass after switch to macOS (diff=%u)\n", Diff);
     return 1;
   }
 
-  memcpy (Snap, gFb, (size_t)FB_W * FB_H * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
+  Diff = MaxCardBottomDiffVsPureGlass (1U, TRUE);
+  if (Diff != 0U) {
+    fprintf (stderr, "FAIL: macOS 27.3 selected bottom has bar/pill residue (diff=%u)\n", Diff);
+    return 1;
+  }
+
+  //
+  // 3. Subsequent manual switch macOS 27.3 (1) -> HyperOS 3 (0) while paused:
+  //    countdown remains permanently stopped; HyperOS 3 selected bottom is pure glass (0-diff).
+  //
+  UniXNUUiModernUpdateProgress (&Ui, &Config, 0U, -1, 0);
   UniXNUUiModernDrawEntry (&Ui, &Config, 1U, FALSE);
-  Diff = MaxRegionDiffVsBuf (Snap, mModern.Boxes[1].X, mModern.Boxes[1].Y, mModern.Boxes[1].W, mModern.Boxes[1].H);
-  free (Snap);
-  if (Diff != 0U) {
-    fprintf (stderr, "FAIL: macOS 27.3 card residue after switching to Fastboot (maxDiff=%u)\n", Diff);
-    return 1;
-  }
-
-  Diff = MaxRegionDiffVsBuf (mModern.BgBuf, TopCheckX, TopCheckY, TopCheckW, TopCheckH);
-  if (Diff != 0U) {
-    fprintf (stderr, "FAIL: top bar zone not clean when paused on Fastboot (diff=%u)\n", Diff);
-    return 1;
-  }
-
-  //
-  // 4. Switch from Fastboot (2) back to HyperOS 3 (0): countdown resumes at 8000ms.
-  //    Then press Esc to explicitly pause: bar cleanly swaps for centered short pill
-  //    matching fresh paused RenderHeroCard bit-for-bit.
-  //
-  UniXNUUiModernDrawEntry (&Ui, &Config, 2U, FALSE);
   UniXNUUiModernDrawEntry (&Ui, &Config, 0U, TRUE);
+  UniXNUUiModernDrawStatus (&Ui, 0, StatusPaused);
+
+  Diff = MaxCardBottomDiffVsPureGlass (0U, TRUE);
+  if (Diff != 0U) {
+    fprintf (stderr, "FAIL: HyperOS 3 selected bottom has bar/pill after manual switch (diff=%u)\n", Diff);
+    return 1;
+  }
+
+  Diff = MaxCardBottomDiffVsPureGlass (1U, FALSE);
+  if (Diff != 0U) {
+    fprintf (stderr, "FAIL: macOS 27.3 unselected bottom not pure glass (diff=%u)\n", Diff);
+    return 1;
+  }
+
+  //
+  // 4. Esc / blank-tap pause directly from active countdown on HyperOS 3 (without full card redraw):
+  //    UniXNUUiModernUpdateProgress(..., -1, 0) must erase the active bar back to pure glass
+  //    bit-for-bit (0-diff vs pure glass AND 0-diff vs fresh RenderHeroCard).
+  //
   UniXNUUiModernUpdateProgress (&Ui, &Config, 0U, 8000, 8000);
   UniXNUUiModernDrawStatus (&Ui, 0, StatusHyper8);
-
-  MeasureBarPixels (Card0BarX, Card0BarY, Card0BarW, Card0BarH, &W0, &L0, &R0, &S0);
+  MeasureBarPixels (Card0BarX, Card0BarY, Card0BarW, Card0BarH, &W0, NULL, NULL, &S0);
   if (W0 < Card0BarW - 2U) {
-    fprintf (stderr, "FAIL: HyperOS 3 bar did not resume to full width after Fastboot (w=%u/%u)\n", W0, Card0BarW);
+    fprintf (stderr, "FAIL: HyperOS 3 bar did not render full width before Esc pause (w=%u/%u)\n", W0, Card0BarW);
     return 1;
   }
 
   UniXNUUiModernUpdateProgress (&Ui, &Config, 0U, -1, 0);
   UniXNUUiModernDrawStatus (&Ui, 0, StatusPaused);
 
-  MeasureBarPixels (Card0BarX, Card0BarY, Card0BarW, Card0BarH, &W0, &L0, &R0, &S0);
-  if ((W0 == 0U) || (W0 >= 120U) || (L0 != (Card0BarW - 1U - R0))) {
-    fprintf (stderr, "FAIL: Esc paused card pill unexpected (w=%u [%u..%u])\n", W0, L0, R0);
+  MeasureBarPixels (Card0BarX, Card0BarY, Card0BarW, Card0BarH, &W0, NULL, NULL, &S0);
+  if (W0 != 0U) {
+    fprintf (stderr, "FAIL: Esc pause left bar/pill pixels on HyperOS 3 (w=%u)\n", W0);
+    return 1;
+  }
+
+  Diff = MaxCardBottomDiffVsPureGlass (0U, TRUE);
+  if (Diff != 0U) {
+    fprintf (stderr, "FAIL: Esc pause did not restore pure glass card bottom (diff=%u)\n", Diff);
     return 1;
   }
 
@@ -761,7 +817,7 @@ RunSmoothProgressUnitTest (
   Diff = MaxRegionDiffVsBuf (Snap, mModern.Boxes[0].X, mModern.Boxes[0].Y, mModern.Boxes[0].W, mModern.Boxes[0].H);
   free (Snap);
   if (Diff != 0U) {
-    fprintf (stderr, "FAIL: Esc paused pill strip differs from RenderHeroCard (maxDiff=%u)\n", Diff);
+    fprintf (stderr, "FAIL: Esc paused card strip differs from RenderHeroCard (maxDiff=%u)\n", Diff);
     return 1;
   }
 
@@ -772,7 +828,8 @@ RunSmoothProgressUnitTest (
   }
 
   //
-  // 5. Fallback non-precise DrawStatus countdown must also NEVER draw a top progress bar.
+  // 5. Fallback non-precise DrawStatus countdown must NEVER draw a top progress bar,
+  //    and clearing via DrawStatus(0, StatusPaused) restores pure glass card bottom.
   //
   UniXNUUiModernDrawStatus (&Ui, 0, StatusHyper5);
   Diff = MaxRegionDiffVsBuf (mModern.BgBuf, TopCheckX, TopCheckY, TopCheckW, TopCheckH);
@@ -781,33 +838,35 @@ RunSmoothProgressUnitTest (
     return 1;
   }
 
+  UniXNUUiModernDrawStatus (&Ui, 0, StatusPaused);
+  Diff = MaxCardBottomDiffVsPureGlass (0U, TRUE);
+  if (Diff != 0U) {
+    fprintf (stderr, "FAIL: fallback DrawStatus pause did not restore pure glass bottom (diff=%u)\n", Diff);
+    return 1;
+  }
+
   //
-  // 6. Loading transition on macOS 27.3 from active countdown:
-  //    UniXNUUiModernUpdateProgress(..., -1, 0) + DrawStatus(0, L"Loading macOS 27.3...")
-  //    must hide the countdown bar, restore the centered focus pill matching fresh RenderHeroCard
-  //    bit-for-bit, leave zero top-bar pixels, and render crisp non-muted Loading text with zero
-  //    stale pixels from the prior countdown string.
+  // 6. Starting/Loading transition from active countdown:
+  //    UniXNUUiModernUpdateProgress(..., -1, 0) + DrawStatus(0, L"Starting HyperOS 3...")
+  //    must cleanly erase the countdown bar back to pure glass (0-diff), leave zero top-bar
+  //    pixels, and render crisp non-muted transition text.
   //
   {
-    static CHAR16  StatusLoadingMac[] = L"Loading macOS 27.3...";
+    static CHAR16  StatusStartingHyper[] = L"Starting HyperOS 3...";
     UINT32         StatusBrightPx;
     UINT32         Sy;
     UINT32         Sx;
-    UINT32         L1;
-    UINT32         R1;
 
-    UniXNUUiModernDrawEntry (&Ui, &Config, 0U, FALSE);
-    UniXNUUiModernDrawEntry (&Ui, &Config, 1U, TRUE);
-    UniXNUUiModernUpdateProgress (&Ui, &Config, 1U, 5200, 8000);
-    UniXNUUiModernDrawStatus (&Ui, 0, StatusMac8);
+    UniXNUUiModernUpdateProgress (&Ui, &Config, 0U, 5200, 8000);
+    UniXNUUiModernDrawStatus (&Ui, 0, StatusHyper8);
 
     // Transition right before UniXNUBootEntry:
-    UniXNUUiModernUpdateProgress (&Ui, &Config, 1U, -1, 0);
-    UniXNUUiModernDrawStatus (&Ui, 0, StatusLoadingMac);
+    UniXNUUiModernUpdateProgress (&Ui, &Config, 0U, -1, 0);
+    UniXNUUiModernDrawStatus (&Ui, 0, StatusStartingHyper);
 
-    MeasureBarPixels (Card1BarX, Card1BarY, Card1BarW, Card1BarH, &W1, &L1, &R1, &S1);
-    if ((W1 == 0U) || (W1 >= 120U) || (L1 != (Card1BarW - 1U - R1))) {
-      fprintf (stderr, "FAIL: Loading transition card pill unexpected (w=%u [%u..%u])\n", W1, L1, R1);
+    Diff = MaxCardBottomDiffVsPureGlass (0U, TRUE);
+    if (Diff != 0U) {
+      fprintf (stderr, "FAIL: Starting transition left bar/pill pixels (diff=%u)\n", Diff);
       return 1;
     }
 
@@ -817,11 +876,11 @@ RunSmoothProgressUnitTest (
     }
 
     memcpy (Snap, gFb, (size_t)FB_W * FB_H * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
-    UniXNUUiModernDrawEntry (&Ui, &Config, 1U, TRUE);
-    Diff = MaxRegionDiffVsBuf (Snap, mModern.Boxes[1].X, mModern.Boxes[1].Y, mModern.Boxes[1].W, mModern.Boxes[1].H);
+    UniXNUUiModernDrawEntry (&Ui, &Config, 0U, TRUE);
+    Diff = MaxRegionDiffVsBuf (Snap, mModern.Boxes[0].X, mModern.Boxes[0].Y, mModern.Boxes[0].W, mModern.Boxes[0].H);
     free (Snap);
     if (Diff != 0U) {
-      fprintf (stderr, "FAIL: Loading transition card strip differs from fresh RenderHeroCard (maxDiff=%u)\n", Diff);
+      fprintf (stderr, "FAIL: Starting transition card strip differs from fresh RenderHeroCard (maxDiff=%u)\n", Diff);
       return 1;
     }
 
@@ -837,24 +896,21 @@ RunSmoothProgressUnitTest (
     }
 
     if (StatusBrightPx < 200U) {
-      fprintf (stderr, "FAIL: Loading status text too dim or missing (brightPx=%u)\n", StatusBrightPx);
+      fprintf (stderr, "FAIL: Starting status text too dim or missing (brightPx=%u)\n", StatusBrightPx);
       return 1;
     }
 
     Diff = MaxRegionDiffVsBuf (mModern.BgBuf, TopCheckX, TopCheckY, TopCheckW, TopCheckH);
     if (Diff != 0U) {
-      fprintf (stderr, "FAIL: top bar zone not clean during Loading transition (diff=%u)\n", Diff);
+      fprintf (stderr, "FAIL: top bar zone not clean during Starting transition (diff=%u)\n", Diff);
       return 1;
     }
   }
 
   printf (
-    "[TEST] Migration, utility pause, Esc pause, Loading transition & fallback status verified:\n"
-    "       Esc paused pill on HyperOS 3: w=%u[%u..%u], parityDiff=0, topZoneDiff=0\n"
-    "[PASS] All single progress bar, Loading transition & countdown-follow assertions succeeded!\n",
-    W0,
-    L0,
-    R0
+    "[TEST] Manual-select permanent pause, zero-pill clean card bottom & transition verified:\n"
+    "       HyperOS 3 & macOS 27.3 paused/selected bottoms: pureGlassDiff=0, barPx=0, topZoneDiff=0\n"
+    "[PASS] All single progress bar, manual-pause clean-card & transition assertions succeeded!\n"
     );
   return 0;
 }

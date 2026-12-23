@@ -896,30 +896,6 @@ def main() -> int:
         "  UniXNUUiDrawStatus (Ui, 0, Line);\n"
         "}",
         "STATIC\n"
-        "BOOLEAN\n"
-        "IsAutoBootOsEntry (\n"
-        "  IN CONST UNIXNU_ENTRY  *Entry\n"
-        "  )\n"
-        "{\n"
-        "  if ((Entry == NULL) || (Entry->Confirm != NULL)) {\n"
-        "    return FALSE;\n"
-        "  }\n\n"
-        "  if ((Entry->Type == UniXNUEntryXnu) || (Entry->Type == UniXNUEntryLinux)) {\n"
-        "    return TRUE;\n"
-        "  }\n\n"
-        "  if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionAndroid)) {\n"
-        "    return TRUE;\n"
-        "  }\n\n"
-        "  if ((Entry->Id != NULL) &&\n"
-        "      ((AsciiStriCmp (Entry->Id, \"android\") == 0) ||\n"
-        "       (AsciiStriCmp (Entry->Id, \"macos\") == 0) ||\n"
-        "       (AsciiStriCmp (Entry->Id, \"linux\") == 0)))\n"
-        "  {\n"
-        "    return TRUE;\n"
-        "  }\n\n"
-        "  return FALSE;\n"
-        "}\n\n"
-        "STATIC\n"
         "VOID\n"
         "DrawCountdown (\n"
         "  IN UNIXNU_UI      *Ui,\n"
@@ -944,7 +920,7 @@ def main() -> int:
         "  }\n\n"
         "  UniXNUUiDrawStatus (Ui, 0, Line);\n"
         "}",
-        "Menu.c show active countdown target title & add IsAutoBootOsEntry",
+        "Menu.c show active countdown target title",
     )
     replace_once(
         unilib / "Menu.c",
@@ -965,7 +941,6 @@ def main() -> int:
         "  INTN           LastShownSecond;",
         "  BOOLEAN        UserActive;\n"
         "  BOOLEAN        ExplicitPaused;\n"
-        "  BOOLEAN        AllowAutoReset;\n"
         "  INTN           RemainingMs;\n"
         "  INTN           TotalMs;\n"
         "  UINTN          CountdownTarget;\n"
@@ -973,16 +948,15 @@ def main() -> int:
         "  UINTN          RotateMs;\n"
         "  UINTN          RotateAccum;\n"
         "  INTN           LastShownSecond;",
-        "Menu.c add countdown reset & target tracking locals",
+        "Menu.c add countdown pause & target tracking locals",
     )
     replace_once(
         unilib / "Menu.c",
         "  RotateMs = Config->RotateSeconds * 1000;",
-        "  AllowAutoReset  = (Countdown && (Config->Timeout > 0));\n"
         "  TotalMs         = (RemainingMs > 0) ? RemainingMs : 0;\n"
         "  CountdownTarget = Config->DefaultIndex;\n"
         "  RotateMs        = Config->RotateSeconds * 1000;",
-        "Menu.c initialize AllowAutoReset, TotalMs & CountdownTarget",
+        "Menu.c initialize TotalMs & CountdownTarget",
     )
     replace_once(
         unilib / "Menu.c",
@@ -1083,12 +1057,12 @@ def main() -> int:
         "  LastShownSecond = -2;\n"
         "  LastShownTarget = (UINTN)-1;\n"
         "  for ( ; ;) {\n"
-        "    INTN  Second = (RemainingMs < 0) ? -1 : (RemainingMs + 999) / 1000;\n\n"
-        "    if ((TotalMs > 0) && (RemainingMs >= 0)) {\n"
+        "    INTN  Second = (ExplicitPaused || (RemainingMs < 0)) ? -1 : (RemainingMs + 999) / 1000;\n\n"
+        "    if (!ExplicitPaused && (TotalMs > 0) && (RemainingMs >= 0)) {\n"
         "      UniXNUUiUpdateProgress (Ui, Config, CountdownTarget, RemainingMs, TotalMs);\n"
         "    }\n\n"
-        "    if ((Second != LastShownSecond) || ((RemainingMs >= 0) && (CountdownTarget != LastShownTarget))) {\n"
-        "      DrawCountdown (Ui, Config, CountdownTarget, RemainingMs, HasInput);\n"
+        "    if ((Second != LastShownSecond) || (!ExplicitPaused && (RemainingMs >= 0) && (CountdownTarget != LastShownTarget))) {\n"
+        "      DrawCountdown (Ui, Config, CountdownTarget, ExplicitPaused ? -1 : RemainingMs, HasInput);\n"
         "      LastShownSecond = Second;\n"
         "      LastShownTarget = CountdownTarget;\n"
         "    }\n\n"
@@ -1099,7 +1073,7 @@ def main() -> int:
         "    Previous = Selected;\n"
         "    if (Signaled == 0) {\n"
         "      UniXNUTouchTick (&TouchTap, TICK_MS);\n\n"
-        "      if (RemainingMs > 0) {\n"
+        "      if (!ExplicitPaused && (RemainingMs > 0)) {\n"
         "        RemainingMs -= TICK_MS;\n"
         "        if (RemainingMs <= 0) {\n"
         "          UniXNUUiUpdateProgress (Ui, Config, CountdownTarget, 0, TotalMs);\n"
@@ -1152,9 +1126,7 @@ def main() -> int:
         "          UserActive = TRUE;\n"
         "          Selected   = Config->DefaultIndex;\n"
         "        }\n\n"
-        "        ExplicitPaused  = TRUE;\n"
-        "        RemainingMs     = -1;\n"
-        "        LastShownSecond = -2;\n"
+        "        NavKey = TRUE;\n"
         "      } else if ((Key.UnicodeChar >= L'1') && (Key.UnicodeChar <= L'9') && ((UINTN)(Key.UnicodeChar - L'1') < Count)) {\n"
         "        Selected = Key.UnicodeChar - L'1';\n"
         "        UniXNULog (\"menu: key %c, booting %u\", Key.UnicodeChar, (UINT32)Selected);\n"
@@ -1169,11 +1141,9 @@ def main() -> int:
         "        break;\n"
         "      }\n\n"
         "      if (NavKey) {\n"
-        "        if (AllowAutoReset && !ExplicitPaused && IsAutoBootOsEntry (&Config->Entries[Selected])) {\n"
-        "          CountdownTarget = Selected;\n"
-        "          RemainingMs     = TotalMs;\n"
-        "          LastShownSecond = -2;\n"
-        "        } else if (RemainingMs >= 0) {\n"
+        "        UserActive     = TRUE;\n"
+        "        ExplicitPaused = TRUE;\n"
+        "        if (RemainingMs >= 0) {\n"
         "          RemainingMs     = -1;\n"
         "          LastShownSecond = -2;\n"
         "        }\n"
@@ -1197,19 +1167,17 @@ def main() -> int:
         "        Target = Selected;\n"
         "        Act    = UniXNUTouchStep (&TouchTap, IsDown, Hit, Selected, Count, &Target);\n"
         "        if (Act == UniXNUTouchSelect) {\n"
-        "          UserActive = TRUE;\n"
-        "          Selected   = Target;\n"
-        "          if (AllowAutoReset && !ExplicitPaused && IsAutoBootOsEntry (&Config->Entries[Selected])) {\n"
-        "            CountdownTarget = Selected;\n"
-        "            RemainingMs     = TotalMs;\n"
-        "            LastShownSecond = -2;\n"
-        "          } else if (RemainingMs >= 0) {\n"
+        "          UserActive     = TRUE;\n"
+        "          ExplicitPaused = TRUE;\n"
+        "          Selected       = Target;\n"
+        "          if (RemainingMs >= 0) {\n"
         "            RemainingMs     = -1;\n"
         "            LastShownSecond = -2;\n"
         "          }\n"
         "        } else if (Act == UniXNUTouchBoot) {\n"
-        "          UserActive = TRUE;\n"
-        "          Selected   = Target;\n"
+        "          UserActive     = TRUE;\n"
+        "          ExplicitPaused = TRUE;\n"
+        "          Selected       = Target;\n"
         "          UniXNULog (\"menu: touch boot %u\", (UINT32)Selected);\n"
         "          TouchBoot = TRUE;\n"
         "          break;\n"
@@ -1218,21 +1186,23 @@ def main() -> int:
         "            UserActive = TRUE;\n"
         "            Selected   = Config->DefaultIndex;\n"
         "          }\n\n"
-        "          ExplicitPaused  = TRUE;\n"
-        "          RemainingMs     = -1;\n"
-        "          LastShownSecond = -2;\n"
+        "          ExplicitPaused = TRUE;\n"
+        "          if (RemainingMs >= 0) {\n"
+        "            RemainingMs     = -1;\n"
+        "            LastShownSecond = -2;\n"
+        "          }\n"
         "        }\n"
         "      }\n\n"
         "      if (TouchBoot) {\n"
         "        break;\n"
         "      }\n"
         "    }\n\n"
+        "    if (ExplicitPaused || (RemainingMs < 0)) {\n"
+        "      UniXNUUiUpdateProgress (Ui, Config, Selected, -1, 0);\n"
+        "    }\n\n"
         "    if (Selected != Previous) {\n"
         "      UniXNUUiDrawEntry (Ui, Config, Previous, FALSE);\n"
         "      UniXNUUiDrawEntry (Ui, Config, Selected, TRUE);\n"
-        "    }\n\n"
-        "    if (RemainingMs < 0) {\n"
-        "      UniXNUUiUpdateProgress (Ui, Config, Selected, -1, 0);\n"
         "    }\n"
         "  }\n\n"
         "  if (Selected != Previous) {\n"
@@ -1240,7 +1210,7 @@ def main() -> int:
         "    UniXNUUiDrawEntry (Ui, Config, Previous, FALSE);\n"
         "    UniXNUUiDrawEntry (Ui, Config, Selected, TRUE);\n"
         "  }",
-        "Menu.c follow selected OS with 8s countdown reset, utility pause, Esc pause, Left/Right nav & touch",
+        "Menu.c permanently stop countdown on any manual selection/interaction, Left/Right nav & touch",
     )
 
     # 7. Switch immediately to pure-black Retina Apple splash for XNU (macOS) in modern theme,
