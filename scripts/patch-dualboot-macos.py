@@ -105,16 +105,21 @@ def main() -> int:
     patch_online_keyboard_auth(args.device)
 
     # 5. Keep the registry blob out of __PRELINK_TEXT to preserve headroom on 16K kernels.
-    # Upstream PR #251 already fixes ShengFastRpc.cpp's includes and C++23 -Werror issues.
+    # Upstream UniXNU-sheng v1.0.0 (PR #252) already places kShengSensorRegBlob in __DATA,__firmware
+    # on macOS via SHENG_SNS_DC; only apply the fallback patch on older checkouts.
     sensors_reg_h = args.device / "package/ShengSensorsRegistryData.h"
     if sensors_reg_h.is_file():
-        replace_once(
-            sensors_reg_h,
-            "static const uint8_t kShengSensorRegBlob[107300] = {\n",
-            "#ifdef KERNEL\n__attribute__((section(\"__DATA_CONST,__const\")))\n#endif\n"
-            "static const uint8_t kShengSensorRegBlob[107300] = {\n",
-            "ShengSensorsRegistryData.h move 107 KiB kShengSensorRegBlob to __DATA_CONST for __PRELINK_TEXT headroom",
-        )
+        reg_text = sensors_reg_h.read_text(encoding="utf-8")
+        if "SHENG_SNS_DC" in reg_text:
+            print(f"[SKIP] {sensors_reg_h}: upstream SHENG_SNS_DC section placement already present")
+        else:
+            replace_once(
+                sensors_reg_h,
+                "static const uint8_t kShengSensorRegBlob[107300] = {\n",
+                "#ifdef KERNEL\n__attribute__((section(\"__DATA_CONST,__const\")))\n#endif\n"
+                "static const uint8_t kShengSensorRegBlob[107300] = {\n",
+                "ShengSensorsRegistryData.h move 107 KiB kShengSensorRegBlob to __DATA_CONST for __PRELINK_TEXT headroom",
+            )
 
     # Sanity verification of capacity math
     cap_bytes = (MACOS_LAST_LBA - MACOS_FIRST_LBA + 1) * 4096
