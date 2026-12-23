@@ -3500,3 +3500,135 @@ UniXNUUiModernHitTest (
 
   return -1;
 }
+
+VOID
+UniXNUUiModernDrawBootSplash (
+  IN UNIXNU_UI           *Ui,
+  IN CONST UNIXNU_ENTRY  *Entry
+  )
+{
+  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Black;
+  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Tile;
+  UINT32                         DrawSize;
+  UINT32                         DestX;
+  UINT32                         DestY;
+  UINT32                         Row;
+  UINT32                         Col;
+
+  if ((Ui == NULL) || (Ui->Mode != UniXNUUiGraphics) || (Ui->Gop == NULL) ||
+      (Entry == NULL) || (Entry->Type != UniXNUEntryXnu))
+  {
+    return;
+  }
+
+#ifndef UNIXNU_HOST_PREVIEW
+  if (gST->ConOut != NULL) {
+    gST->ConOut->EnableCursor (gST->ConOut, FALSE);
+  }
+#endif
+
+  //
+  // Reset transient countdown/progress state so returning to UniXNUUiModernDrawFrame
+  // on any boot error starts cleanly without stale bar state.
+  //
+  mModern.CountdownActive     = FALSE;
+  mModern.HasPreciseProgress  = FALSE;
+  mModern.ActiveCountdownSec  = -1;
+  mModern.ProgressRemainingMs = -1;
+  mModern.ProgressTotalMs     = 0;
+  mModern.LastCardFill256     = -1;
+
+  //
+  // Fill entire framebuffer with pure black (#000000) to match native macOS boot handoff.
+  //
+  Black = mColBlack;
+  Ui->Gop->Blt (Ui->Gop, &Black, EfiBltVideoFill, 0, 0, 0, 0, Ui->Width, Ui->Height, 0);
+
+  //
+  // Render 1:1 256x256 Retina pure-white Apple logo at 3048x2032 (~225px tall),
+  // or integer-scaled proportionately on other display resolutions.
+  //
+  if ((mModern.Scale1000 == 0U) || (mModern.Scale1000 == 1000U)) {
+    DrawSize = MODERN_BOOT_APPLE_SIZE;
+  } else {
+    DrawSize = ModernScale (MODERN_BOOT_APPLE_SIZE);
+  }
+
+  if (DrawSize > Ui->Width) {
+    DrawSize = Ui->Width;
+  }
+
+  if (DrawSize > Ui->Height) {
+    DrawSize = Ui->Height;
+  }
+
+  if (DrawSize == 0U) {
+    return;
+  }
+
+  Tile = AllocatePool ((UINTN)DrawSize * DrawSize * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
+  if (Tile == NULL) {
+    return;
+  }
+
+  for (Row = 0; Row < DrawSize; Row++) {
+    UINT32  SyFp;
+    UINT32  Iy0;
+    UINT32  Iy1;
+    UINT32  Fy;
+    UINT32  InvFy;
+
+    if (DrawSize == MODERN_BOOT_APPLE_SIZE) {
+      Iy0   = Row;
+      Iy1   = Row;
+      Fy    = 0U;
+      InvFy = 256U;
+    } else {
+      SyFp  = (DrawSize > 1U) ? (UINT32)(((UINT64)Row * ((UINT64)(MODERN_BOOT_APPLE_SIZE - 1U) << 8)) / (DrawSize - 1U)) : 0U;
+      Iy0   = SyFp >> 8;
+      Iy1   = (Iy0 + 1U < MODERN_BOOT_APPLE_SIZE) ? (Iy0 + 1U) : Iy0;
+      Fy    = SyFp & 0xFFU;
+      InvFy = 256U - Fy;
+    }
+
+    for (Col = 0; Col < DrawSize; Col++) {
+      UINT8  Alpha;
+
+      if (DrawSize == MODERN_BOOT_APPLE_SIZE) {
+        Alpha = mModernBootAppleLogo[(UINTN)Iy0 * MODERN_BOOT_APPLE_SIZE + Col];
+      } else {
+        UINT32  SxFp;
+        UINT32  Ix0;
+        UINT32  Ix1;
+        UINT32  Fx;
+        UINT32  InvFx;
+        UINT32  A;
+
+        SxFp  = (DrawSize > 1U) ? (UINT32)(((UINT64)Col * ((UINT64)(MODERN_BOOT_APPLE_SIZE - 1U) << 8)) / (DrawSize - 1U)) : 0U;
+        Ix0   = SxFp >> 8;
+        Ix1   = (Ix0 + 1U < MODERN_BOOT_APPLE_SIZE) ? (Ix0 + 1U) : Ix0;
+        Fx    = SxFp & 0xFFU;
+        InvFx = 256U - Fx;
+
+        A = ((((UINT32)mModernBootAppleLogo[(UINTN)Iy0 * MODERN_BOOT_APPLE_SIZE + Ix0] * InvFx +
+               (UINT32)mModernBootAppleLogo[(UINTN)Iy0 * MODERN_BOOT_APPLE_SIZE + Ix1] * Fx) * InvFy +
+              ((UINT32)mModernBootAppleLogo[(UINTN)Iy1 * MODERN_BOOT_APPLE_SIZE + Ix0] * InvFx +
+               (UINT32)mModernBootAppleLogo[(UINTN)Iy1 * MODERN_BOOT_APPLE_SIZE + Ix1] * Fx) * Fy + 32768U) >> 16);
+        Alpha = (UINT8)((A > 255U) ? 255U : A);
+      }
+
+      //
+      // Pure white (#FFFFFF) over pure black (#000000) evaluates directly to (Alpha, Alpha, Alpha).
+      //
+      Tile[(UINTN)Row * DrawSize + Col].Blue     = Alpha;
+      Tile[(UINTN)Row * DrawSize + Col].Green    = Alpha;
+      Tile[(UINTN)Row * DrawSize + Col].Red      = Alpha;
+      Tile[(UINTN)Row * DrawSize + Col].Reserved = 0;
+    }
+  }
+
+  DestX = (Ui->Width  - DrawSize) / 2U;
+  DestY = (Ui->Height - DrawSize) / 2U;
+  Ui->Gop->Blt (Ui->Gop, Tile, EfiBltBufferToVideo, 0, 0, DestX, DestY, DrawSize, DrawSize, 0);
+  FreePool (Tile);
+}

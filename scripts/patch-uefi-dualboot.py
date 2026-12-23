@@ -575,9 +575,11 @@ def main() -> int:
         "VOID\nUniXNUUiModernDrawStatus (\n  IN UNIXNU_UI      *Ui,\n  IN UINTN          Line,\n  IN CONST CHAR16   *Text\n  );\n\n"
         "VOID\nUniXNUUiModernUpdateProgress (\n  IN UNIXNU_UI            *Ui,\n  IN CONST UNIXNU_CONFIG  *Config,\n  IN UINTN                TargetIndex,\n  IN INTN                 RemainingMs,\n  IN INTN                 TotalMs\n  );\n\n"
         "INTN\nUniXNUUiModernHitTest (\n  IN UNIXNU_UI            *Ui,\n  IN CONST UNIXNU_CONFIG  *Config,\n  IN UINTN                X,\n  IN UINTN                Y\n  );\n\n"
+        "VOID\nUniXNUUiModernDrawBootSplash (\n  IN UNIXNU_UI           *Ui,\n  IN CONST UNIXNU_ENTRY  *Entry\n  );\n\n"
         "VOID\nUniXNUUiUpdateProgress (\n  IN UNIXNU_UI            *Ui,\n  IN CONST UNIXNU_CONFIG  *Config,\n  IN UINTN                TargetIndex,\n  IN INTN                 RemainingMs,\n  IN INTN                 TotalMs\n  );\n\n"
-        "INTN\nUniXNUUiHitTest (\n  IN UNIXNU_UI            *Ui,\n  IN CONST UNIXNU_CONFIG  *Config,\n  IN UINTN                X,\n  IN UINTN                Y\n  );",
-        "Internal.h declare UniXNUUiModern*, UniXNUUiUpdateProgress & UniXNUUiHitTest functions",
+        "INTN\nUniXNUUiHitTest (\n  IN UNIXNU_UI            *Ui,\n  IN CONST UNIXNU_CONFIG  *Config,\n  IN UINTN                X,\n  IN UINTN                Y\n  );\n\n"
+        "VOID\nUniXNUUiDrawBootSplash (\n  IN UNIXNU_UI           *Ui,\n  IN CONST UNIXNU_ENTRY  *Entry\n  );",
+        "Internal.h declare UniXNUUiModern*, UniXNUUiUpdateProgress, UniXNUUiHitTest & UniXNUUiDrawBootSplash functions",
     )
 
     replace_once(
@@ -707,8 +709,21 @@ def main() -> int:
         "    return UniXNUUiModernHitTest (Ui, Config, X, Y);\n"
         "  }\n\n"
         "  return -1;\n"
+        "}\n\n"
+        "VOID\n"
+        "UniXNUUiDrawBootSplash (\n"
+        "  IN UNIXNU_UI           *Ui,\n"
+        "  IN CONST UNIXNU_ENTRY  *Entry\n"
+        "  )\n"
+        "{\n"
+        "  if ((Ui == NULL) || (Ui->Mode != UniXNUUiGraphics)) {\n"
+        "    return;\n"
+        "  }\n\n"
+        "  if (Ui->Theme == UniXNUThemeModern) {\n"
+        "    UniXNUUiModernDrawBootSplash (Ui, Entry);\n"
+        "  }\n"
         "}",
-        "Ui.c add UniXNUUiUpdateProgress & UniXNUUiHitTest",
+        "Ui.c add UniXNUUiUpdateProgress, UniXNUUiHitTest & UniXNUUiDrawBootSplash",
     )
 
     replace_once(
@@ -1228,24 +1243,27 @@ def main() -> int:
         "Menu.c follow selected OS with 8s countdown reset, utility pause, Esc pause, Left/Right nav & touch",
     )
 
-    # 7. Show clean "Loading <Title>..." / "Starting <Title>..." transition on graphics UI before boot
+    # 7. Switch immediately to pure-black Retina Apple splash for XNU (macOS) in modern theme,
+    #    and keep clean "Loading/Starting <Title>..." transition for non-XNU entries/other themes.
     replace_once(
         unilib / "Main.c",
         "    Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);",
-        "    if ((Ui.Mode == UniXNUUiGraphics) &&\n"
-        "        !((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionExit)))\n"
-        "    {\n"
-        "      CHAR16  StatusLine[128];\n\n"
-        "      UniXNUUiUpdateProgress (&Ui, &Config, Index, -1, 0);\n"
-        "      if (Entry->Type == UniXNUEntryAction) {\n"
-        "        UnicodeSPrint (StatusLine, sizeof (StatusLine), L\"Starting %s...\", Entry->Title);\n"
-        "      } else {\n"
-        "        UnicodeSPrint (StatusLine, sizeof (StatusLine), L\"Loading %s...\", Entry->Title);\n"
-        "      }\n\n"
-        "      UniXNUUiDrawStatus (&Ui, 0, StatusLine);\n"
+        "    if (Ui.Mode == UniXNUUiGraphics) {\n"
+        "      if ((Ui.Theme == UniXNUThemeModern) && (Entry->Type == UniXNUEntryXnu)) {\n"
+        "        UniXNUUiDrawBootSplash (&Ui, Entry);\n"
+        "      } else if (!((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionExit))) {\n"
+        "        CHAR16  StatusLine[128];\n\n"
+        "        UniXNUUiUpdateProgress (&Ui, &Config, Index, -1, 0);\n"
+        "        if (Entry->Type == UniXNUEntryAction) {\n"
+        "          UnicodeSPrint (StatusLine, sizeof (StatusLine), L\"Starting %s...\", Entry->Title);\n"
+        "        } else {\n"
+        "          UnicodeSPrint (StatusLine, sizeof (StatusLine), L\"Loading %s...\", Entry->Title);\n"
+        "        }\n\n"
+        "        UniXNUUiDrawStatus (&Ui, 0, StatusLine);\n"
+        "      }\n"
         "    }\n\n"
         "    Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);",
-        "Main.c hide countdown progress bar and show Loading/Starting transition before boot",
+        "Main.c draw native Apple boot splash for XNU in modern theme & transition status otherwise",
     )
 
     # 8. Silence DarwinBoot normal-path Print() calls (route to DEBUG_INFO) so GraphicsConsoleDxe
@@ -1379,6 +1397,70 @@ def main() -> int:
             + "\n".join(remaining_prints)
         )
     print(f"[OK]   DarwinBoot.c verified: 15 normal-path Print() silenced, {len(remaining_prints)} error/refusal Print() preserved")
+
+    # 9. Remove DarwinBoot Entry.S Slot 0 bottom-right green square (0xFF00FF00) so the pure-black
+    #    Retina Apple splash hands off seamlessly to macOS while preserving all cache/MMU shutdown steps.
+    darwin_entry_s = args.unixnu / "drivers/DarwinBoot/DarwinBootPkg/Driver/Entry.S"
+    replace_once(
+        darwin_entry_s,
+        "  // Paint and flush a 24x24 green square (BGRA 0xFF00FF00) in the bottom-right\n"
+        "  // corner (slot 0 of 3: x=width-120, y=height-48; 12px gap, 24px edge margin)\n"
+        "  // before cache maintenance, MMU shutdown and the branch to the kernel.\n"
+        "  cbz x4, 2f\n"
+        "  ldr x9, [x0, #0x38]\n"
+        "  cbz x9, 2f\n"
+        "  ldr x10, [x0, #0x40]\n"
+        "  ldr x11, [x0, #0x48]\n"
+        "  subs x10, x10, #120\n"
+        "  b.lo 2f\n"
+        "  subs x11, x11, #48\n"
+        "  b.lo 2f\n"
+        "  madd x11, x11, x9, x4\n"
+        "  add x11, x11, x10, lsl #2\n"
+        "  mov w12, #0xFF00\n"
+        "  movk w12, #0xFF00, lsl #16\n"
+        "  mov x10, #24\n"
+        "3:\n"
+        "  mov x13, #96\n"
+        "4:\n"
+        "  subs x13, x13, #4\n"
+        "  str w12, [x11, x13]\n"
+        "  b.ne 4b\n"
+        "  dsb sy\n"
+        "  bic x14, x11, x7\n"
+        "  add x15, x11, #96\n"
+        "5:\n"
+        "  dc civac, x14\n"
+        "  add x14, x14, x6\n"
+        "  cmp x14, x15\n"
+        "  b.lo 5b\n"
+        "  add x11, x11, x9\n"
+        "  subs x10, x10, #1\n"
+        "  b.ne 3b\n"
+        "  dsb sy\n"
+        "2:\n"
+        "  add x5, x2, x3",
+        "  // Silent Boot: skip Slot 0 bottom-right green square diagnostic overlay so the\n"
+        "  // pure-black Retina Apple splash transitions cleanly into macOS.\n"
+        "2:\n"
+        "  add x5, x2, x3",
+        "Entry.S remove bottom-right Slot 0 green square",
+    )
+    entry_s_text = darwin_entry_s.read_text(encoding="utf-8")
+    if "0xFF00" in entry_s_text:
+        raise SystemExit("ERROR: unexpected green square constant 0xFF00 still present in Entry.S")
+    for required_asm in (
+        "msr daifset, #15",
+        "mrs x6, ctr_el0",
+        "dc civac, x4",
+        "ic iallu",
+        "mrs x4, sctlr_el1",
+        "tlbi vmalle1",
+        "br x1",
+    ):
+        if required_asm not in entry_s_text:
+            raise SystemExit(f"ERROR: Entry.S missing critical instruction: {required_asm}")
+    print("[OK]   Entry.S verified: Slot 0 green square removed, all cache/MMU/branch steps intact")
 
     print("ALL UEFI dual-boot patches applied cleanly!")
     return 0

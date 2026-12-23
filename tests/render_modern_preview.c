@@ -1066,6 +1066,226 @@ RunTouchHitTestAndStateMachineUnitTest (
   return 0;
 }
 
+static int
+RunBootSplashUnitTest (
+  void
+  )
+{
+  EFI_GRAPHICS_OUTPUT_PROTOCOL   Gop;
+  UNIXNU_UI                      Ui;
+  UNIXNU_CONFIG                  Config;
+  UNIXNU_ENTRY                   Entries[5];
+  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *BeforeSnap;
+  UINTN                          I;
+  UINT32                         X;
+  UINT32                         Y;
+  UINT32                         BoxX;
+  UINT32                         BoxY;
+  UINT32                         BoxS;
+  UINT32                         WhitePx;
+  UINT32                         AaPx;
+  UINT32                         MinX;
+  UINT32                         MaxX;
+  UINT32                         MinY;
+  UINT32                         MaxY;
+  UINT32                         Diff;
+
+  static CHAR16  StatusMac8[] = L"Booting macOS 27.3 in 8 s";
+  static CHAR16  StatusHint[] = L"Up/Down: select    Enter: boot    1-9: boot entry    Esc: stop timer";
+  static CHAR16  StatusMenu[] = L"Select an entry";
+
+  SetupStandardConfig (&Gop, &Ui, &Config, Entries);
+  gWallpaperPath = NULL;
+  UniXNUUiModernInit (&Config, &Ui);
+  UniXNUUiModernDrawFrame (&Ui, &Config);
+  for (I = 0; I < Config.EntryCount; I++) {
+    UniXNUUiModernDrawEntry (&Ui, &Config, I, I == 1U);
+  }
+  UniXNUUiModernDrawStatus (&Ui, 1, StatusHint);
+  UniXNUUiModernUpdateProgress (&Ui, &Config, 1U, 5200, 8000);
+  UniXNUUiModernDrawStatus (&Ui, 0, StatusMac8);
+
+  BeforeSnap = (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)malloc ((size_t)FB_W * FB_H * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
+  if (BeforeSnap == NULL) {
+    return 1;
+  }
+
+  //
+  // 1. Non-XNU entry (HyperOS 3 action) must be a safe no-op for DrawBootSplash.
+  //
+  memcpy (BeforeSnap, gFb, (size_t)FB_W * FB_H * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
+  UniXNUUiModernDrawBootSplash (&Ui, &Entries[0]);
+  Diff = MaxRegionDiffVsBuf (BeforeSnap, 0U, 0U, FB_W, FB_H);
+  if (Diff != 0U) {
+    free (BeforeSnap);
+    fprintf (stderr, "FAIL: DrawBootSplash modified framebuffer for non-XNU entry (diff=%u)\n", Diff);
+    return 1;
+  }
+
+  //
+  // 2. XNU entry (macOS 27.3) switches immediately to pure black #000000 +
+  //    centered pure-white anti-aliased Retina Apple logo.
+  //
+  UniXNUUiModernDrawBootSplash (&Ui, &Entries[1]);
+
+  BoxS = MODERN_BOOT_APPLE_SIZE;
+  BoxX = (FB_W - BoxS) / 2U;
+  BoxY = (FB_H - BoxS) / 2U;
+
+  WhitePx = 0U;
+  AaPx    = 0U;
+  MinX    = FB_W;
+  MaxX    = 0U;
+  MinY    = FB_H;
+  MaxY    = 0U;
+
+  for (Y = 0U; Y < FB_H; Y++) {
+    for (X = 0U; X < FB_W; X++) {
+      EFI_GRAPHICS_OUTPUT_BLT_PIXEL  P = gFb[(UINTN)Y * FB_W + X];
+      BOOLEAN                        InBox;
+
+      InBox = (X >= BoxX) && (X < BoxX + BoxS) && (Y >= BoxY) && (Y < BoxY + BoxS);
+      if (!InBox) {
+        if ((P.Red != 0U) || (P.Green != 0U) || (P.Blue != 0U)) {
+          free (BeforeSnap);
+          fprintf (
+            stderr,
+            "FAIL: non-black pixel outside Apple logo box at (%u,%u): RGB=(%u,%u,%u)\n",
+            X,
+            Y,
+            P.Red,
+            P.Green,
+            P.Blue
+            );
+          return 1;
+        }
+      } else {
+        if ((P.Red != P.Green) || (P.Red != P.Blue)) {
+          free (BeforeSnap);
+          fprintf (
+            stderr,
+            "FAIL: non-monochrome pixel inside Apple logo at (%u,%u): RGB=(%u,%u,%u)\n",
+            X,
+            Y,
+            P.Red,
+            P.Green,
+            P.Blue
+            );
+          return 1;
+        }
+
+        if (P.Red == 255U) {
+          WhitePx++;
+        } else if (P.Red > 0U) {
+          AaPx++;
+        }
+
+        if (P.Red > 0U) {
+          if (X < MinX) MinX = X;
+          if (X > MaxX) MaxX = X;
+          if (Y < MinY) MinY = Y;
+          if (Y > MaxY) MaxY = Y;
+        }
+      }
+    }
+  }
+
+  //
+  // Verify crisp, unclipped, centered Retina Apple logo geometry and clean macOS progress bar zone.
+  //
+  if ((WhitePx < 18000U) || (AaPx < 400U)) {
+    free (BeforeSnap);
+    fprintf (stderr, "FAIL: Apple splash logo pixel coverage unexpected (white=%u aa=%u)\n", WhitePx, AaPx);
+    return 1;
+  }
+
+  if ((MinX <= BoxX) || (MaxX >= BoxX + BoxS - 1U) || (MinY <= BoxY) || (MaxY >= BoxY + BoxS - 1U)) {
+    free (BeforeSnap);
+    fprintf (
+      stderr,
+      "FAIL: Apple splash logo touches or clips box border [%u..%u, %u..%u] vs box [%u..%u, %u..%u]\n",
+      MinX, MaxX, MinY, MaxY, BoxX, BoxX + BoxS - 1U, BoxY, BoxY + BoxS - 1U
+      );
+    return 1;
+  }
+
+  {
+    UINT32  LogoW  = MaxX - MinX + 1U;
+    UINT32  LogoH  = MaxY - MinY + 1U;
+    INT32   CxOff  = (INT32)((MinX + MaxX) / 2U) - (INT32)(FB_W / 2U);
+    INT32   CyOff  = (INT32)((MinY + MaxY) / 2U) - (INT32)(FB_H / 2U);
+
+    if ((LogoH < 210U) || (LogoH > 235U) || (LogoW < 170U) || (LogoW > 200U) ||
+        (CxOff < -8) || (CxOff > 8) || (CyOff < -8) || (CyOff > 8))
+    {
+      free (BeforeSnap);
+      fprintf (
+        stderr,
+        "FAIL: Apple splash geometry out of expected Retina bounds: %ux%u centerOff=(%d,%d)\n",
+        LogoW, LogoH, CxOff, CyOff
+        );
+      return 1;
+    }
+
+    printf (
+      "[TEST] Native Retina Apple boot splash verified:\n"
+      "       Background outside logo box (incl. corners, Slot 0 & rectY~1836 progress zone): 100%% #000000\n"
+      "       Apple logo: %ux%u px at [%u..%u, %u..%u], centerOff=(%d,%d) px, solidWhite=%u px, AA=%u px\n",
+      LogoW, LogoH, MinX, MaxX, MinY, MaxY, CxOff, CyOff, WhitePx, AaPx
+      );
+  }
+
+  //
+  // 3. Verify complete, glitch-free recovery back to the aurora menu if UniXNUBootEntry returns.
+  //
+  UniXNUUiModernDrawFrame (&Ui, &Config);
+  for (I = 0; I < Config.EntryCount; I++) {
+    UniXNUUiModernDrawEntry (&Ui, &Config, I, I == 1U);
+  }
+  UniXNUUiModernDrawStatus (&Ui, 1, StatusHint);
+  UniXNUUiModernDrawStatus (&Ui, 0, StatusMenu);
+  memcpy (BeforeSnap, gFb, (size_t)FB_W * FB_H * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
+
+  UniXNUUiModernInit (&Config, &Ui);
+  UniXNUUiModernDrawFrame (&Ui, &Config);
+  for (I = 0; I < Config.EntryCount; I++) {
+    UniXNUUiModernDrawEntry (&Ui, &Config, I, I == 1U);
+  }
+  UniXNUUiModernDrawStatus (&Ui, 1, StatusHint);
+  UniXNUUiModernDrawStatus (&Ui, 0, StatusMenu);
+
+  Diff = MaxRegionDiffVsBuf (BeforeSnap, 0U, 0U, FB_W, FB_H);
+  free (BeforeSnap);
+  if (Diff != 0U) {
+    fprintf (stderr, "FAIL: aurora menu redraw after Apple boot splash differed from clean init (maxDiff=%u)\n", Diff);
+    return 1;
+  }
+
+  printf ("[PASS] Native Apple boot splash & post-failure aurora menu recovery verified!\n");
+  return 0;
+}
+
+static void
+RenderBootSplashScenario (
+  const char  *OutPpm
+  )
+{
+  EFI_GRAPHICS_OUTPUT_PROTOCOL  Gop;
+  UNIXNU_UI                     Ui;
+  UNIXNU_CONFIG                 Config;
+  UNIXNU_ENTRY                  Entries[5];
+
+  SetupStandardConfig (&Gop, &Ui, &Config, Entries);
+  gWallpaperPath = NULL;
+  UniXNUUiModernInit (&Config, &Ui);
+  UniXNUUiModernDrawFrame (&Ui, &Config);
+  UniXNUUiModernDrawBootSplash (&Ui, &Entries[1]);
+
+  if (WritePpm (OutPpm) == 0) {
+    printf ("[OK] Rendered %s (%ux%u, native pure-black Retina Apple boot splash)\n", OutPpm, FB_W, FB_H);
+  }
+}
+
 static void
 RenderScenario (
   const char    *OutPpm,
@@ -1142,6 +1362,11 @@ main (
     return 1;
   }
 
+  if (RunBootSplashUnitTest () != 0) {
+    free (gFb);
+    return 1;
+  }
+
   snprintf (PathBuf, sizeof (PathBuf), "%s/preview-modern-default.ppm", OutDir);
   RenderScenario (PathBuf, NULL, 0, 8000, 8000, StatusCountdown);
 
@@ -1164,6 +1389,9 @@ main (
     snprintf (PathBuf, sizeof (PathBuf), "%s/preview-modern-loading.ppm", OutDir);
     RenderScenario (PathBuf, WallpaperBmp, 1, -1, 0, StatusLoading);
   }
+
+  snprintf (PathBuf, sizeof (PathBuf), "%s/preview-modern-apple-splash.ppm", OutDir);
+  RenderBootSplashScenario (PathBuf);
 
   free (gFb);
   return 0;
