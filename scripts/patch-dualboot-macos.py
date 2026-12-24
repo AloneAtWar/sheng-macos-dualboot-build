@@ -121,6 +121,10 @@ def main() -> int:
                 "ShengSensorsRegistryData.h move 107 KiB kShengSensorRegBlob to __DATA_CONST for __PRELINK_TEXT headroom",
             )
 
+    # 6. Private dual-boot cosmetic patch: suppress ONLY the 2 bottom-right 24x24 blue/magenta
+    # XNU entry-probe squares while keeping panic_screen and _panic_trap_to_debugger 100% intact.
+    patch_suppress_entry_probe_squares(args.unixnu)
+
     # Sanity verification of capacity math
     cap_bytes = (MACOS_LAST_LBA - MACOS_FIRST_LBA + 1) * 4096
     expected_bytes = 256 * 1024**3
@@ -128,6 +132,33 @@ def main() -> int:
         raise SystemExit(f"ERROR: Partition size {cap_bytes} != {expected_bytes}")
     print(f"[VERIFIED] Target partition='{MACOS_PARTITION_NAME}', size={cap_bytes // (1024**3)} GiB, data_gib={MACOS_DATA_GIB} GiB")
     return 0
+
+
+def patch_suppress_entry_probe_squares(unixnu: Path) -> None:
+    """Suppress stage 1 blue & stage 2 magenta 24x24 entry-probe squares without harming panic_screen."""
+    probe_py = unixnu / "scripts/patch-xnu-entry-probe.py"
+    replace_once(
+        probe_py,
+        "    # (site, cave stage, symbols the cave is linked with)\n"
+        "    sites = [(ENTRY_VA, 1, {'target': START_FIRST_CPU}),\n"
+        "             (MMU_ENABLE_VA, 2, {'target': MMU_ENABLE_VA + 4})]\n",
+        "    # (site, cave stage, symbols the cave is linked with)\n"
+        "    # Suppress visual stage 1 blue & stage 2 magenta 24x24 entry-probe squares while keeping panic_screen intact.\n"
+        "    sites = []\n",
+        "patch-xnu-entry-probe.py suppress stage 1 blue & stage 2 magenta entry-probe squares",
+    )
+    replace_once(
+        probe_py,
+        "        PANIC_CAVE = max(CAVES[stage] for _, stage, _ in sites) + CAVE_SIZE\n",
+        "        PANIC_CAVE = (max(CAVES[stage] for _, stage, _ in sites) + CAVE_SIZE) if sites else CAVES[1]\n",
+        "patch-xnu-entry-probe.py place PANIC_CAVE at CAVES[1] when sites is empty",
+    )
+    replace_once(
+        probe_py,
+        "    print(f'patched {args.kernel.name}: stage 1 blue bar, stage 2 magenta bar, {description}')\n",
+        "    print(f'patched {args.kernel.name}: no entry probe squares, {description}')\n",
+        "patch-xnu-entry-probe.py log suppression of entry probe squares",
+    )
 
 
 def patch_online_keyboard_auth(device: Path) -> None:

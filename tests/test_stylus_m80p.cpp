@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host unit tests for Xiaomi Focus Stylus 1st-Gen (M80p) pure-integer modules:
+//   - TouchPen.h (4-plane 0x1d decoder, M80p tilt LUT, PalmCooldown)
+//   - TouchPenStroke.h (hover/contact/lift/edge-hold & adaptive BLE cadence)
+//   - PenBlePressure.h (15B prefixed, 14B unprefixed incl. low-byte=0x05, 3B, 2B, P81c, invalid)
+//   - ShengPenPower.h (PMIC GLINK 0x53..0x5b encode/decode, double-MAC guard, timeout)
+//   - penDescriptor byte-level USB HID report descriptor validation
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "../assets/stylus-m80p/PenBlePressure.h"
+#include "../assets/stylus-m80p/ShengPenPower.h"
+#include "../assets/stylus-m80p/TouchPen.h"
+#include "../assets/stylus-m80p/TouchPenStroke.h"
+
+static void put_le16(uint8_t *p, int16_t v) {
+    uint16_t u = static_cast<uint16_t>(v);
+    p[0] = static_cast<uint8_t>(u & 0xffu);
+    p[1] = static_cast<uint8_t>((u >> 8) & 0xffu);
+}
+
+static void put_plane_short(uint8_t *plane, unsigned node, unsigned line, int16_t val) {
+    // Nodes=40, Lines=12, RowMajor=false -> index = node * 12 + line
+    put_le16(plane + (node * 12u + line) * 2u, val);
+}
+
+static void put_plane_long(uint8_t *plane, unsigned node, unsigned line, int16_t val) {
+    // Nodes=60, Lines=8, RowMajor=true -> index = line * 60 + node
+    put_le16(plane + (line * 60u + node) * 2u, val);
+}
+
+static void test_touch_pen_decode_and_tilt() {
+    uint8_t payload[5160];
+    memset(payload, 0, sizeof(payload));
+    payload[shengPen::kindOffset] = shengPen::kind;
+
+    // Empty planes must not decode.
+    shengPen::Point pt = {};
+    assert(!shengPen::decode(payload, sizeof(payload), false, pt));
+    // Wrong kind must not decode.
+    payload[shengPen::kindOffset] = 0x00;
+    assert(!shengPen::decode(payload, sizeof(payload), false, pt));
+    payload[shengPen::kindOffset] = shengPen::kind;
+
+    uint8_t *p0 = payload + shengPen::planeOffset;
+    uint8_t *p1 = p0 + shengPen::planeBytes;
+    uint8_t *p2 = p1 + shengPen::planeBytes;
+    uint8_t *p3 = p2 + shengPen::planeBytes;
+
+    // Synthesize symmetric tip peak at short node 20 (centre=1056 -> 10560) and long node 30 (centre=1549 -> 15490)
+    put_plane_short(p0, 19, 4, 400);
+    put_plane_short(p0, 20, 4, 1200);
+    put_plane_short(p0, 21, 4, 400);
+
+    put_plane_long(p1, 29, 3, 400);
+    put_plane_long(p1, 30, 3, 1200);
+    put_plane_long(p1, 31, 3, 400);
+
+    // Without ring signal, tip decodes and tilt stays neutral (0, 0).
+    assert(shengPen::decode(payload, sizeof(payload), false, pt));
+    assert(pt.x >= 15400 && pt.x <= 15580);
+    // y is mirrored: shortMax - shortAxis = 20319 - 10560 = 9759
+    assert(pt.y >= 9680 && pt.y <= 9840);
+    assert(pt.tiltX == 0 && pt.tiltY == 0);
+
+    // Add ring shifted +1 long node (+500 in 0.1px -> +15 deg) and -2 short nodes (dy = 10560 - 9560 = +1000 -> ~59 deg)
+    put_plane_short(p2, 17, 4, 300);
+    put_plane_short(p2, 18, 4, 900);
+    put_plane_short(p2, 19, 4, 300);
+
+    put_plane_long(p3, 30, 3, 300);
+    put_plane_long(p3, 31, 3, 900);
+    put_plane_long(p3, 32, 3, 300);
+
+    assert(shengPen::decode(payload, sizeof(payload), true, pt));
+    assert(pt.tiltX >= 12 && pt.tiltX <= 18);
+    assert(pt.tiltY >= 55 && pt.tiltY <= 62);
+
+    // Direct M80p tilt LUT boundary verification.
+    assert(shengPen::tilt(0) == 0);
+    assert(shengPen::tilt(500) == 15);
+    assert(shengPen::tilt(650) == 30);
+    assert(shengPen::tilt(870) == 45);
+    assert(shengPen::tilt(1010) == 60);
+    assert(shengPen::tilt(1080) == 70);
+    assert(shengPen::tilt(2000) == 70);
+    assert(shengPen::tilt(-650) == -30);
+    assert(shengPen::tilt(-1500) == -70);
+
+    printf("[PASS] test_touch_pen_decode_and_tilt\n");
+}
+
+static void test_palm_cooldown() {
+    shengPen::PalmCooldown pc = {};
+    constexpr uint64_t ms = 1000000ull;
+
+    // Inactive initially -> passes finger frames.
+    assert(!pc.shouldDropFingerFrame(100 * ms, 1, 12));
+
+    // Arm at t = 1000 ms (250 ms cooldown -> until 1250 ms).
+    pc.arm(1000 * ms);
+    assert(pc.shouldDropFingerFrame(1050 * ms, 1, 12));
+    assert(pc.shouldDropFingerFrame(1249 * ms, 2, 12));
+    assert(pc.dropped == 2u);
+
+    // At t = 1250 ms cooldown expired, but full-slot burst guard (n == 12) STILL suppresses transition burst.
+    assert(pc.shouldDropFingerFrame(1250 * ms, 12, 12));
+    assert(pc.dropped == 3u);
+
+    // Normal 1-finger touch after cooldown passes cleanly.
+    assert(!pc.shouldDropFingerFrame(1260 * ms, 1, 12));
+    // Clean empty frame disarms burst guard.
+    assert(!pc.shouldDropFingerFrame(1270 * ms, 0, 12));
+    assert(!pc.burstGuard);
+    assert(!pc.shouldDropFingerFrame(1280 * ms, 12, 12));
+
+    printf("[PASS] test_palm_cooldown\n");
+}
+
+static void test_pen_ble_pressure() {
+    uint32_t p = 0, raw = 0;
+
+    // 1. 15-byte 0x05-prefixed M80p Report 5 (pressure = 0x08AB = 2219)
+    uint8_t r15[15] = {0x05, 0xAB, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    assert(sheng_pen_ble_decode_pressure_for_pid(SHENG_PEN_PID_FOCUS_M80P, 5, r15, sizeof(r15), &p, &raw) == 1);
+    assert(raw == 2219u && p == 2219u);
+
+    // 2. 15-byte with WRONG report prefix must be rejected.
+    r15[0] = 0x04;
+    assert(sheng_pen_ble_decode_pressure_for_pid(SHENG_PEN_PID_FOCUS_M80P, 5, r15, sizeof(r15), &p, &raw) == 0);
+
+    // 3. 14-byte unprefixed M80p Report 5 (pressure = 3000 = 0x0BB8)
+    uint8_t r14[14] = {0xB8, 0x0B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    assert(sheng_pen_ble_decode_pressure_for_pid(SHENG_PEN_PID_FOCUS_M80P, 5, r14, sizeof(r14), &p, &raw) == 1);
+    assert(raw == 3000u && p == 3000u);
+
+    // 4. CRITICAL EDGE CASE: 14-byte unprefixed Report 5 where low byte == 0x05 (pressure = 0x0105 = 261)!
+    // Must read data[0..1], NOT mistakenly treat data[0]==5 as a Report ID prefix!
+    uint8_t r14_low5[14] = {0x05, 0x01, 0x99, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    assert(sheng_pen_ble_decode_pressure_for_pid(SHENG_PEN_PID_FOCUS_M80P, 5, r14_low5, sizeof(r14_low5), &p, &raw) == 1);
+    assert(raw == 261u && p == 261u);
+
+    // 5. 2-byte unprefixed & 3-byte prefixed short payloads.
+    uint8_t r2[2] = {0xFF, 0x1F}; // 8191
+    assert(sheng_pen_ble_decode_pressure_for_pid(SHENG_PEN_PID_FOCUS_M80P, 5, r2, sizeof(r2), &p, &raw) == 1);
+    assert(p == 8191u);
+
+    uint8_t r3[3] = {0x05, 0xFF, 0x3F}; // 16383 -> clamped to 8191 for M80p
+    assert(sheng_pen_ble_decode_pressure_for_pid(SHENG_PEN_PID_FOCUS_M80P, 5, r3, sizeof(r3), &p, &raw) == 1);
+    assert(raw == 16383u && p == 8191u);
+
+    // 6. P81c (16383 max) scales linearly to 0..8191 (8192 -> 4095)
+    uint8_t rp81[15] = {0x05, 0x00, 0x20, 0}; // 8192
+    assert(sheng_pen_ble_decode_pressure_for_pid(SHENG_PEN_PID_FOCUS_PRO_P81C, 5, rp81, sizeof(rp81), &p, &raw) == 1);
+    assert(raw == 8192u && p == 4095u);
+
+    // 7. Reject wrong report_id, NULL, or 1-byte buffers.
+    assert(sheng_pen_ble_decode_pressure_for_pid(SHENG_PEN_PID_FOCUS_M80P, 2, r14, sizeof(r14), &p, &raw) == 0);
+    assert(sheng_pen_ble_decode_pressure_for_pid(SHENG_PEN_PID_FOCUS_M80P, 5, r2, 1, &p, &raw) == 0);
+    assert(sheng_pen_ble_decode_pressure_for_pid(SHENG_PEN_PID_FOCUS_M80P, 5, nullptr, 14, &p, &raw) == 0);
+
+    // 8. Freshness helper.
+    assert(sheng_pen_ble_fresh_pressure(4000, 1000, 1400, 500) == 4000u);
+    assert(sheng_pen_ble_fresh_pressure(4000, 1000, 1500, 500) == 0u);
+    assert(sheng_pen_ble_fresh_pressure(9999, 1000, 1100, 500) == 8191u);
+
+    printf("[PASS] test_pen_ble_pressure\n");
+}
+
+static void test_pen_stroke_state_machine() {
+    penStroke::StrokeState st = {};
+    constexpr uint64_t ms = 1000000ull;
+
+    // 1. Hover entry (pressure = 0)
+    auto o = st.onFrame(100 * ms, 10000, 8000, 10, -5, 0, 95 * ms, true);
+    assert(o.action == penStroke::Action::Emit && o.inRange && !o.tipDown && o.pressure == 0);
+
+    // 2. Contact onset with positive BLE pressure
+    o = st.onFrame(110 * ms, 10100, 8050, 12, -4, 1500, 108 * ms, true);
+    assert(o.action == penStroke::Action::Emit && o.inRange && o.tipDown && o.pressure == 1500);
+
+    // 3. Fast BLE cadence (< 60 ms x3) tightens maxAge from 500 ms -> 240 ms
+    st.onFrame(125 * ms, 10200, 8100, 12, -4, 2200, 122 * ms, true);
+    st.onFrame(140 * ms, 10300, 8150, 12, -4, 2400, 136 * ms, true);
+    st.onFrame(155 * ms, 10400, 8200, 12, -4, 2600, 150 * ms, true);
+    assert(st.cadence.maxAgeNs == penStroke::pressureFastMaxAgeNs);
+
+    // 4. Missed THP frame while BLE pressure is still fresh holds contact (no premature lift).
+    o = st.onMissedFrame(170 * ms, 2600, 150 * ms, true);
+    assert(o.action == penStroke::Action::None && st.tipDown && st.inRange);
+
+    // 5. Explicit zero BLE pressure closes stroke cleanly at lastContactX/Y (10400, 8200) without drift!
+    o = st.onFrame(180 * ms, 10999, 8999, 0, 0, 0, 178 * ms, true);
+    assert(o.action == penStroke::Action::Emit && o.inRange && !o.tipDown && o.lifting);
+    assert(o.x == 10400 && o.y == 8200);
+
+    // 6. Two hover misses release range cleanly.
+    o = st.onMissedFrame(190 * ms, 0, 178 * ms, true);
+    assert(o.action == penStroke::Action::None);
+    o = st.onMissedFrame(200 * ms, 0, 178 * ms, true);
+    assert(o.action == penStroke::Action::ReleaseRange && !o.inRange && !st.inRange);
+
+    // 7. Edge-hold window: contact started near edge gets 300 ms limit when BLE is fresh.
+    st.resetAll();
+    st.onFrame(500 * ms, 100, 100, 0, 0, 1800, 498 * ms, true);
+    assert(st.edgeStarted);
+    o = st.onTimeoutTick(720 * ms, 1800, 700 * ms, true); // 220 ms > 200 ms normal, < 300 ms edge
+    assert(o.action == penStroke::Action::None && st.inRange && st.tipDown);
+    o = st.onTimeoutTick(810 * ms, 1800, 800 * ms, true); // 310 ms >= 300 ms edge
+    assert(o.action == penStroke::Action::ReleaseRange && !st.inRange);
+
+    printf("[PASS] test_pen_stroke_state_machine\n");
+}
+
+static void make_glink_reply(uint8_t out[24], uint32_t prop, uint32_t val, int32_t result) {
+    pen_power_put(out + 0, 32778u);
+    pen_power_put(out + 4, 1u);
+    pen_power_put(out + 8, 0x50u);
+    pen_power_put(out + 12, prop);
+    pen_power_put(out + 16, val);
+    pen_power_put(out + 20, static_cast<uint32_t>(result));
+}
+
+static void test_sheng_pen_power() {
+    ShengPenPower pp;
+    pen_power_init(&pp);
+    pen_power_begin(&pp, 1000u);
+
+    uint32_t expected_vals[PenPowerFields] = {
+        0x11223344u, // PenMacLow
+        0x00005566u, // PenMacHigh
+        120u,        // PenIout
+        5000u,       // PenVout
+        85u,         // PenSoc
+        1u,          // PenHall3
+        0u,          // PenHall4
+        2u,          // PenTxState
+        0u           // PenPlaceError
+    };
+
+    uint8_t req[24], rsp[24];
+    int rc = 0;
+    for (unsigned step = 0; step < PenPowerFields + 2; ++step) {
+        assert(pen_power_next(&pp, req) == 24u);
+        assert(pen_power_u32(req) == 32778u);
+        assert(pen_power_u32(req + 8) == 0x50u);
+        uint32_t prop = pen_power_u32(req + 16);
+        assert(prop >= 0x53u && prop < 0x53u + PenPowerFields);
+        make_glink_reply(rsp, prop, expected_vals[prop - 0x53u], 0);
+        rc = pen_power_receive(&pp, rsp, sizeof(rsp), 1000u + step * 10u);
+        assert(rc == (step + 1 == PenPowerFields + 2 ? 2 : 1));
+    }
+    assert(pp.valid == ((1u << PenPowerFields) - 1u));
+    assert(pp.value[PenMacLow] == 0x11223344u);
+    assert(pp.value[PenMacHigh] == 0x00005566u);
+    assert(pp.value[PenSoc] == 85u);
+    assert(pp.value[PenHall3] == 1u);
+
+    // Double-MAC mismatch mid-cycle must clear MAC valid bits (bits 0..1).
+    pen_power_begin(&pp, 3000u);
+    for (unsigned step = 0; step < PenPowerFields + 2; ++step) {
+        assert(pen_power_next(&pp, req) == 24u);
+        uint32_t prop = pen_power_u32(req + 16);
+        uint32_t val = expected_vals[prop - 0x53u];
+        if (step == PenPowerFields) val ^= 0xffu; // PenMacLow changed at end of cycle!
+        make_glink_reply(rsp, prop, val, 0);
+        rc = pen_power_receive(&pp, rsp, sizeof(rsp), 3000u + step * 10u);
+    }
+    assert(rc == 2);
+    assert((pp.valid & 3u) == 0u);
+    assert((pp.valid & (1u << PenSoc)) != 0u);
+
+    // Timeout advances cursor and increments error count.
+    pen_power_begin(&pp, 6000u);
+    assert(pen_power_next(&pp, req) == 24u);
+    assert(pen_power_timeout(&pp, 6500u) == 1);
+    assert(pp.last_result == -60 && pp.errors >= 1u);
+
+    printf("[PASS] test_sheng_pen_power\n");
+}
+
+// Byte-level HID report descriptor parser validating penDescriptor from NativeHidInput.cpp.
+static void test_pen_hid_descriptor() {
+    static const uint8_t penDescriptor[] = {
+        0x05,0x0d,0x09,0x02,0xa1,0x01,0x85,0x04,
+        0x09,0x20,0xa1,0x00,
+        0x09,0x32,0x09,0x42,0x09,0x44,0x09,0x5a,
+        0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x04,0x81,0x02,
+        0x75,0x04,0x95,0x01,0x81,0x03,
+        0x05,0x01,0x09,0x30,0x55,0x0e,0x65,0x11,0x35,0x00,0x46,0x3d,0x0a,
+        0x15,0x00,0x26,0xff,0x7f,0x75,0x10,0x95,0x01,0x81,0x02,
+        0x09,0x31,0x46,0xd3,0x06,0x81,0x02,
+        0x35,0x00,0x45,0x00,0x55,0x00,0x65,0x00,
+        0x05,0x0d,0x09,0x30,0x15,0x00,0x26,0xff,0x1f,0x75,0x10,0x95,0x01,0x81,0x02,
+        0x09,0x3d,0x09,0x3e,0x15,0xba,0x25,0x46,0x35,0xba,0x45,0x46,0x65,0x14,
+        0x75,0x08,0x95,0x02,0x81,0x02,
+        0xc0,0xc0
+    };
+
+    uint32_t usagePage = 0, reportSize = 0, reportCount = 0, reportId = 0;
+    int32_t logMin = 0, logMax = 0, physMin = 0, physMax = 0;
+    uint32_t unit = 0, unitExp = 0;
+    uint32_t totalInputBits = 0;
+    int collectionDepth = 0;
+    std::vector<uint32_t> localUsages;
+    bool sawX = false, sawY = false, sawPressure = false, sawTiltX = false, sawTiltY = false;
+    bool sawInRange = false, sawTip = false, sawBarrel = false, sawBarrel2 = false;
+
+    size_t i = 0;
+    while (i < sizeof(penDescriptor)) {
+        uint8_t b = penDescriptor[i++];
+        unsigned sizeCode = b & 3u;
+        unsigned len = (sizeCode == 3u) ? 4u : sizeCode;
+        unsigned type = (b >> 2) & 3u;
+        unsigned tag  = (b >> 4) & 0x0fu;
+        assert(i + len <= sizeof(penDescriptor));
+        uint32_t uval = 0;
+        for (unsigned k = 0; k < len; ++k) uval |= static_cast<uint32_t>(penDescriptor[i + k]) << (8u * k);
+        int32_t sval = static_cast<int32_t>(uval);
+        if (len == 1 && (uval & 0x80u)) sval = static_cast<int32_t>(uval | 0xffffff00u);
+        else if (len == 2 && (uval & 0x8000u)) sval = static_cast<int32_t>(uval | 0xffff0000u);
+        i += len;
+
+        if (type == 1) { // Global
+            if (tag == 0) usagePage = uval;
+            else if (tag == 1) logMin = sval;
+            else if (tag == 2) logMax = sval;
+            else if (tag == 3) physMin = sval;
+            else if (tag == 4) physMax = sval;
+            else if (tag == 5) unitExp = uval;
+            else if (tag == 6) unit = uval;
+            else if (tag == 7) reportSize = uval;
+            else if (tag == 8) reportId = uval;
+            else if (tag == 9) reportCount = uval;
+        } else if (type == 2) { // Local
+            if (tag == 0) localUsages.push_back(uval);
+        } else if (type == 0) { // Main
+            if (tag == 0x0a) {
+                ++collectionDepth;
+            } else if (tag == 0x0c) {
+                assert(collectionDepth > 0);
+                --collectionDepth;
+            } else if (tag == 0x08) { // Input
+                totalInputBits += reportSize * reportCount;
+                for (uint32_t u : localUsages) {
+                    if (usagePage == 0x0d && u == 0x32) sawInRange = true;
+                    if (usagePage == 0x0d && u == 0x42) sawTip = true;
+                    if (usagePage == 0x0d && u == 0x44) sawBarrel = true;
+                    if (usagePage == 0x0d && u == 0x5a) sawBarrel2 = true;
+                    if (usagePage == 0x01 && u == 0x30) {
+                        sawX = true;
+                        assert(logMin == 0 && logMax == 32767);
+                        assert(physMin == 0 && physMax == 2621 && unit == 0x11 && unitExp == 0x0e);
+                    }
+                    if (usagePage == 0x01 && u == 0x31) {
+                        sawY = true;
+                        assert(logMin == 0 && logMax == 32767);
+                        assert(physMin == 0 && physMax == 1747 && unit == 0x11 && unitExp == 0x0e);
+                    }
+                    if (usagePage == 0x0d && u == 0x30) {
+                        sawPressure = true;
+                        assert(logMin == 0 && logMax == 8191 && unit == 0 && physMax == 0);
+                    }
+                    if (usagePage == 0x0d && u == 0x3d) {
+                        sawTiltX = true;
+                        assert(logMin == -70 && logMax == 70 && physMin == -70 && physMax == 70 && unit == 0x14);
+                    }
+                    if (usagePage == 0x0d && u == 0x3e) sawTiltY = true;
+                }
+            }
+            localUsages.clear();
+        }
+    }
+
+    assert(collectionDepth == 0);
+    assert(reportId == 4u);
+    assert(totalInputBits == 72u); // 9 payload bytes + 1 Report ID byte = 10-byte report
+    assert(sawInRange && sawTip && sawBarrel && sawBarrel2);
+    assert(sawX && sawY && sawPressure && sawTiltX && sawTiltY);
+
+    printf("[PASS] test_pen_hid_descriptor (report_id=%u, payload=%u bytes + 1 ID = 10 bytes)\n",
+           reportId, totalInputBits / 8u);
+}
+
+int main() {
+    test_touch_pen_decode_and_tilt();
+    test_palm_cooldown();
+    test_pen_ble_pressure();
+    test_pen_stroke_state_machine();
+    test_sheng_pen_power();
+    test_pen_hid_descriptor();
+    printf("ALL STYLUS M80P HOST TESTS PASSED (6/6)\n");
+    return 0;
+}

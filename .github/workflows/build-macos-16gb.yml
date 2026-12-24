@@ -75,10 +75,12 @@ jobs:
         with:
           python-version: '3.14'
 
-      - name: Apply dual-boot macos partition and online keyboard auth patches
+      - name: Apply dual-boot macos partition, online keyboard auth, and opt-in M80p stylus patches
         run: |
           python3 repo/scripts/patch-dualboot-macos.py --unixnu UniXNU --device device
+          python3 repo/scripts/patch-stylus-m80p.py --unixnu UniXNU --device device
           grep -n 'wanted\[\]' device/drivers/ShengUfs/RootLayout.h
+          grep -q 'no entry probe squares' UniXNU/scripts/patch-xnu-entry-probe.py
           python3 device/scripts/check-wn8030-host.py
           python3 device/scripts/check-devauth-host.py
           python3 device/scripts/check-sensors-fastrpc-host.py
@@ -100,6 +102,26 @@ jobs:
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Run M80p stylus host tests and build arm64 macOS userland tools
+        run: |
+          set -euo pipefail
+          xcrun --sdk macosx clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            repo/tests/test_stylus_m80p.cpp -o /tmp/test_stylus_m80p
+          /tmp/test_stylus_m80p
+
+          mkdir -p stylus-tools-out
+          xcrun --sdk macosx clang -arch arm64 -O2 -Wall -Wextra -Werror -fobjc-arc \
+            -framework Foundation -framework IOKit -framework CoreBluetooth -framework IOBluetooth \
+            repo/assets/stylus-m80p/macos-tools/sheng-pen-dock.m -o stylus-tools-out/sheng-pen-dock
+          xcrun --sdk macosx clang -arch arm64 -O2 -Wall -Wextra -Werror -fobjc-arc \
+            -framework Foundation -framework AppKit \
+            repo/assets/stylus-m80p/macos-tools/pen-event-probe.m -o stylus-tools-out/pen-event-probe
+          codesign --force --sign - stylus-tools-out/sheng-pen-dock
+          codesign --force --sign - stylus-tools-out/pen-event-probe
+          file stylus-tools-out/sheng-pen-dock stylus-tools-out/pen-event-probe
+          tar -czf stylus-tools-arm64.tar.gz -C stylus-tools-out sheng-pen-dock pen-event-probe
+          ls -lh stylus-tools-arm64.tar.gz
 
       - name: Restore build inputs cache
         id: build-cache
@@ -251,6 +273,9 @@ jobs:
             dst="${pair##*:}"
             age -r "$ARTIFACT_RECIPIENT" -o "release-artifacts/$dst" "$src"
           done
+          if [ -f stylus-tools-arm64.tar.gz ]; then
+            age -r "$ARTIFACT_RECIPIENT" -o release-artifacts/stylus-tools-arm64.tar.gz.age stylus-tools-arm64.tar.gz
+          fi
           if [ '${{ inputs.root_storage }}' = true ] && [ -f "$WORK_DIR/userdata/userdata-root.img" ]; then
             age -r "$ARTIFACT_RECIPIENT" -o "release-artifacts/macos-root.json.age" "$WORK_DIR/userdata/userdata-root.json"
             zstd -T0 -3 -c "$WORK_DIR/userdata/userdata-root.img" \
