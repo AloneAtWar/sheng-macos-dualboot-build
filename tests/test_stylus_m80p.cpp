@@ -256,12 +256,42 @@ static void test_sheng_pen_hid_core() {
     assert(em == (SHENG_HID_DIG_EVENT_RANGE | SHENG_HID_DIG_EVENT_TOUCH |
                   SHENG_HID_DIG_EVENT_POSITION | SHENG_HID_DIG_EVENT_ATTRIBUTE));
 
-    // Deterministic UUID formatting (RFC 4122 v4 layout)
-    char u1[37], u2[37];
-    sheng_pen_format_container_uuid(0x0123456789abcdefULL, u1);
-    sheng_pen_format_container_uuid(0x0123456789abcdefULL, u2);
-    assert(strlen(u1) == 36u && strcmp(u1, u2) == 0);
-    assert(u1[8] == '-' && u1[13] == '-' && u1[14] == '4' && u1[18] == '-' && u1[23] == '-');
+    // Deterministic UUID v5 formatting matching NativeLegacyDisplay / NativeHidInput / ShengAlsHidCore bit-for-bit
+    auto ref_native_uuid = [](uint64_t seed, char out[37]) {
+        static const char label[] = "builtin-display-container";
+        static const char hex[] = "0123456789ABCDEF";
+        uint8_t u[16];
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (unsigned i = 0; i < 8u; ++i) h = (h ^ ((seed >> (8u * i)) & 0xffu)) * 0x100000001b3ull;
+        for (unsigned half = 0; half < 2u; ++half) {
+            for (const char *c = label; *c; ++c) h = (h ^ (uint8_t)*c) * 0x100000001b3ull;
+            h = (h ^ (uint64_t)half) * 0x100000001b3ull;
+            for (unsigned i = 0; i < 8u; ++i) u[half * 8u + i] = (uint8_t)(h >> (8u * i));
+        }
+        u[6] = (uint8_t)((u[6] & 0x0fu) | 0x50u);
+        u[8] = (uint8_t)((u[8] & 0x3fu) | 0x80u);
+        unsigned p = 0;
+        for (unsigned i = 0; i < 16u; ++i) {
+            if (i == 4u || i == 6u || i == 8u || i == 10u) out[p++] = '-';
+            out[p++] = hex[(u[i] >> 4) & 0xfu];
+            out[p++] = hex[u[i] & 0xfu];
+        }
+        out[36] = '\0';
+    };
+    const uint64_t seeds[] = {0ULL, 0x0123456789abcdefULL, 0xdeadbeefcafebabeULL};
+    for (uint64_t s : seeds) {
+        char u1[37], uref[37];
+        sheng_pen_format_container_uuid(s, u1);
+        ref_native_uuid(s, uref);
+        assert(strlen(u1) == 36u && strcmp(u1, uref) == 0);
+        assert(u1[8] == '-' && u1[13] == '-' && u1[14] == '5' && u1[18] == '-' && u1[23] == '-');
+        assert(u1[19] == '8' || u1[19] == '9' || u1[19] == 'A' || u1[19] == 'B');
+    }
+    assert(SHENG_HID_TRANSDUCER_TYPE_STYLUS == 0u);
+    assert(SHENG_HID_TRANSDUCER_TYPE_FINGER == 2u);
+    assert(SHENG_HID_FIELD_DIG_IDENTITY == 0x000b0006u);
+    assert(SHENG_HID_FIELD_DIG_DISPLAY_INT == 0x000b0019u);
+    assert(SHENG_HID_SUPPORTED_EVENT_MASK_DIG == (1ULL << 11));
 
     printf("[PASS] test_sheng_pen_hid_core\n");
 }

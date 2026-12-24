@@ -28,7 +28,9 @@ extern "C" {
 // Verified 26C5035r IOHIDFamily Digitizer event type & field constants
 // (cross-checked directly against 26C5035r IOHIDEvent::setIntegerValue/setFixedValue).
 #define SHENG_HID_EVENT_TYPE_DIGITIZER          11u
+#define SHENG_HID_SUPPORTED_EVENT_MASK_DIG      (1ULL << SHENG_HID_EVENT_TYPE_DIGITIZER)
 #define SHENG_HID_TRANSDUCER_TYPE_STYLUS        0u
+#define SHENG_HID_TRANSDUCER_TYPE_FINGER        2u
 #define SHENG_HID_TRANSDUCER_TYPE_HAND          3u
 #define SHENG_HID_ORIENTATION_TYPE_TILT         0u
 
@@ -48,6 +50,7 @@ extern "C" {
 #define SHENG_HID_FIELD_DIG_TILT_X              0x000b000du
 #define SHENG_HID_FIELD_DIG_TILT_Y              0x000b000eu
 #define SHENG_HID_FIELD_DIG_COLLECTION          0x000b0016u
+#define SHENG_HID_FIELD_DIG_DISPLAY_INT         0x000b0019u
 
 #define SHENG_HID_DIG_EVENT_RANGE               (1u << 0)
 #define SHENG_HID_DIG_EVENT_TOUCH               (1u << 1)
@@ -125,31 +128,36 @@ static inline uint32_t sheng_pen_hid_event_mask(int in_range, int prev_in_range,
 }
 
 // Deterministic built-in display container/display UUID matching NativeLegacyDisplay
-// (IOMFBUUID), NativeHidInput::publishContainerID, and ShengAlsHidCore.h.
+// (IOMFBUUID), NativeHidInput::publishContainerID, and ShengAlsHidCore.h bit-for-bit
+// (sequential FNV-1a of little-endian unique-chip-id + "builtin-display-container", UUID v5).
 static inline void sheng_pen_format_container_uuid(uint64_t seed, char out[37])
 {
-    static const char kSalt[] = "builtin-display-container";
+    static const char kLabel[] = "builtin-display-container";
     static const char kHex[] = "0123456789ABCDEF";
-    uint64_t h0 = 0xcbf29ce484222325ULL ^ seed;
-    uint64_t h1 = 0x84222325cbf29ce4ULL ^ (seed * 0x100000001b3ULL);
-    for (unsigned i = 0; kSalt[i]; ++i) {
-        h0 = (h0 ^ (uint8_t)kSalt[i]) * 0x100000001b3ULL;
-        h1 = (h1 ^ (uint8_t)kSalt[i]) * 0x100000001b3ULL;
-    }
-    uint8_t b[16];
+    static const uint8_t kDashAfter[16] = { 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0 };
+    uint8_t u[16];
+    uint64_t h = 0xcbf29ce484222325ULL;
     for (unsigned i = 0; i < 8u; ++i) {
-        b[i] = (uint8_t)(h0 >> (56u - i * 8u));
-        b[8u + i] = (uint8_t)(h1 >> (56u - i * 8u));
+        h = (h ^ ((seed >> (8u * i)) & 0xffu)) * 0x100000001b3ULL;
     }
-    b[6] = (uint8_t)((b[6] & 0x0fu) | 0x40u);
-    b[8] = (uint8_t)((b[8] & 0x3fu) | 0x80u);
-    unsigned pos = 0;
+    for (unsigned half = 0; half < 2u; ++half) {
+        for (unsigned k = 0; kLabel[k]; ++k) {
+            h = (h ^ (uint8_t)kLabel[k]) * 0x100000001b3ULL;
+        }
+        h = (h ^ (uint64_t)half) * 0x100000001b3ULL;
+        for (unsigned i = 0; i < 8u; ++i) {
+            u[half * 8u + i] = (uint8_t)(h >> (8u * i));
+        }
+    }
+    u[6] = (uint8_t)((u[6] & 0x0fu) | 0x50u);
+    u[8] = (uint8_t)((u[8] & 0x3fu) | 0x80u);
+    unsigned pos = 0u;
     for (unsigned i = 0; i < 16u; ++i) {
-        if (i == 4u || i == 6u || i == 8u || i == 10u) out[pos++] = '-';
-        out[pos++] = kHex[b[i] >> 4];
-        out[pos++] = kHex[b[i] & 0x0fu];
+        out[pos++] = kHex[(u[i] >> 4) & 0x0fu];
+        out[pos++] = kHex[u[i] & 0x0fu];
+        if (kDashAfter[i]) out[pos++] = '-';
     }
-    out[36] = '\0';
+    out[pos] = '\0';
 }
 
 #ifdef __cplusplus
