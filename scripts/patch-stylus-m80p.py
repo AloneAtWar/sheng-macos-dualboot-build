@@ -114,6 +114,11 @@ def patch_sheng_hid_input(device: Path) -> None:
         device / "drivers/ShengHidInput/PenBlePressure.h",
         "PenBlePressure.h",
     )
+    copy_asset(
+        ASSETS / "ShengPenHidCore.h",
+        device / "drivers/ShengHidInput/ShengPenHidCore.h",
+        "ShengPenHidCore.h (for ShengHidInput)",
+    )
 
     hid_cpp = device / "drivers/ShengHidInput/NativeHidInput.cpp"
 
@@ -132,6 +137,7 @@ def patch_sheng_hid_input(device: Path) -> None:
         "#include <libkern/c++/OSArray.h>\n"
         "#include <libkern/c++/OSData.h>\n"
         "#include \"PenBlePressure.h\"\n"
+        "#include \"ShengPenHidCore.h\"\n"
         "#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API\n"
         "#include <IOKit/hid/IOHIDElement.h>\n"
         "#endif\n"
@@ -140,8 +146,10 @@ def patch_sheng_hid_input(device: Path) -> None:
     )
 
     pen_block = """#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-// Report 4: Digitizer / Pen / Stylus (10-byte report).
+// Report 4: Digitizer / Pen / Stylus (12-byte report: ID + flags + X + Y + Pressure + TiltX16 + TiltY16).
 // Physical dimensions match the 12.4" 3:2 panel (262.1 mm x 174.7 mm in 0.1 mm units).
+// Tip Pressure LogicalMax=4095 matches M80p 4096-level range; X/Y Tilt use 16-bit
+// signed Logical -32767..+32767 (Physical -90..+90 deg) for macOS NSEvent.tilt [-1..+1].
 static const unsigned char penDescriptor[] = {
     0x05,0x0d,0x09,0x02,0xa1,0x01,0x85,0x04,
     0x09,0x20,0xa1,0x00,
@@ -152,9 +160,9 @@ static const unsigned char penDescriptor[] = {
     0x15,0x00,0x26,0xff,0x7f,0x75,0x10,0x95,0x01,0x81,0x02,
     0x09,0x31,0x46,0xd3,0x06,0x81,0x02,
     0x35,0x00,0x45,0x00,0x55,0x00,0x65,0x00,
-    0x05,0x0d,0x09,0x30,0x15,0x00,0x26,0xff,0x1f,0x75,0x10,0x95,0x01,0x81,0x02,
-    0x09,0x3d,0x09,0x3e,0x15,0xba,0x25,0x46,0x35,0xba,0x45,0x46,0x65,0x14,
-    0x75,0x08,0x95,0x02,0x81,0x02,
+    0x05,0x0d,0x09,0x30,0x15,0x00,0x26,0xff,0x0f,0x75,0x10,0x95,0x01,0x81,0x02,
+    0x09,0x3d,0x09,0x3e,0x16,0x01,0x80,0x26,0xff,0x7f,0x35,0xa6,0x45,0x5a,0x65,0x14,
+    0x75,0x10,0x95,0x02,0x81,0x02,
     0xc0,0xc0
 };
 // Mode 3 companion absolute mouse for proven desktop click/drag fallback.
@@ -173,41 +181,38 @@ struct PenPointerSample { unsigned x, y; bool range, contact; };
 
 #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
 // Pure-kernel observer for Xiaomi Focus Pen (VID 0x0022 PID 0x4D80 / 0x4D81)
-// BLE HID IOHIDUserDevice: workloop-serialized reads of Report 5 pressure and
-// Report 2 physical keys (0x4E lower/PageDown, 0x4B upper/PageUp, 0x6E top/F19).
+// BLE HID IOHIDUserDevice: workloop-serialized reads of live Report ID 5
+// (pressure) and Report ID 2 (side keys 0x4E/0x4B & top Focus key 0x6E)
+// directly from kIOHIDInputReportElementsKey (actual IOHIDElement* instances).
 namespace penBle {
 constexpr unsigned kMaxDevices = 4;
 constexpr uint32_t kVendorId = SHENG_PEN_VID_XIAOMI_BT;
 constexpr uint32_t kProductIdM80p = SHENG_PEN_PID_FOCUS_M80P;
 constexpr uint32_t kProductIdP81c = SHENG_PEN_PID_FOCUS_PRO_P81C;
-constexpr uint32_t kUsagePageKeyboard = 7u;
-constexpr uint32_t kUsageSideLower = 0x4eu; // Page Down (near tip) -> Barrel Switch 0x44
-constexpr uint32_t kUsageSideUpper = 0x4bu; // Page Up (middle)     -> Secondary Barrel 0x5A
-constexpr uint32_t kUsageFocusKey  = 0x6eu; // F19 (top Focus key)  -> tracked/logged
 constexpr uint64_t kPressureTimeoutNs = 500000000ull;
 
 struct Slot {
     IOHIDDevice *device;
     IOHIDElement *report5;
-    IOHIDElement *keyLower;
-    IOHIDElement *keyUpper;
-    IOHIDElement *keyFocus;
+    IOHIDElement *report2;
     uint32_t vid;
     uint32_t pid;
 };
 
 struct ReadState {
     IOHIDElement *report5;
-    IOHIDElement *keyLower;
-    IOHIDElement *keyUpper;
-    IOHIDElement *keyFocus;
+    IOHIDElement *report2;
     uint32_t pid;
     bool hasPressure;
     uint32_t pressure;
     uint32_t rawPressure;
     uint32_t r5Len;
     uint64_t timestamp;
+    bool hasReport2;
+    uint32_t r2Len;
+    uint64_t r2Timestamp;
     uint32_t buttons;
+    uint32_t key;
 };
 
 static IOLock *gLock;
@@ -217,6 +222,7 @@ static Slot gSlots[kMaxDevices];
 static unsigned gSlotCount;
 static uint64_t gTimeoutTicks;
 static uint64_t gLastReportTs;
+static uint64_t gLastReport2Ts;
 static uint32_t gPrevButtons;
 static ShengPenBleDiag gDiag;
 
@@ -252,28 +258,9 @@ static bool isFocusPenBle(IOHIDDevice *device, uint32_t *vidOut, uint32_t *pidOu
     OSSafeReleaseNULL(vidObj);
     return ok;
 }
-static void findKeyboardKeys(OSArray *elements, unsigned depth,
-                             IOHIDElement *&kLower, IOHIDElement *&kUpper, IOHIDElement *&kFocus) {
-    if (!elements || depth > 8 || (kLower && kUpper && kFocus)) return;
-    const unsigned count = elements->getCount();
-    for (unsigned i = 0; i < count && !(kLower && kUpper && kFocus); ++i) {
-        IOHIDElement *elem = asElement(elements->getObject(i));
-        if (!elem) continue;
-        if (elem->getUsagePage() == kUsagePageKeyboard) {
-            const uint32_t u = elem->getUsage();
-            if (u == kUsageSideLower && !kLower) { kLower = elem; kLower->retain(); }
-            else if (u == kUsageSideUpper && !kUpper) { kUpper = elem; kUpper->retain(); }
-            else if (u == kUsageFocusKey && !kFocus) { kFocus = elem; kFocus->retain(); }
-        }
-        if (OSArray *children = elem->getChildElements())
-            findKeyboardKeys(children, depth + 1, kLower, kUpper, kFocus);
-    }
-}
 static void releaseSlot(Slot &slot) {
     OSSafeReleaseNULL(slot.report5);
-    OSSafeReleaseNULL(slot.keyLower);
-    OSSafeReleaseNULL(slot.keyUpper);
-    OSSafeReleaseNULL(slot.keyFocus);
+    OSSafeReleaseNULL(slot.report2);
     OSSafeReleaseNULL(slot.device);
     slot.vid = 0;
     slot.pid = 0;
@@ -283,49 +270,45 @@ static bool onMatched(void *, void *, IOService *service, IONotifier *) {
     uint32_t vid = 0, pid = 0;
     if (!isFocusPenBle(device, &vid, &pid)) return true;
     IOHIDElement *report5 = nullptr;
-    IOHIDElement *kLower = nullptr, *kUpper = nullptr, *kFocus = nullptr;
+    IOHIDElement *report2 = nullptr;
     if (OSObject *raw = device->copyProperty(kIOHIDInputReportElementsKey)) {
         if (OSArray *arr = OSDynamicCast(OSArray, raw)) {
             for (unsigned i = 0; i < arr->getCount(); ++i) {
                 IOHIDElement *elem = asElement(arr->getObject(i));
-                if (elem && elem->getReportID() == 5u) {
+                if (!elem) continue;
+                const uint32_t rid = elem->getReportID();
+                if (rid == 5u && !report5) {
                     report5 = elem;
                     report5->retain();
-                    break;
+                } else if (rid == 2u && !report2) {
+                    report2 = elem;
+                    report2->retain();
                 }
             }
         }
         raw->release();
     }
-    if (OSObject *raw = device->copyProperty(kIOHIDElementKey)) {
-        if (OSArray *arr = OSDynamicCast(OSArray, raw)) {
-            findKeyboardKeys(arr, 0, kLower, kUpper, kFocus);
-        }
-        raw->release();
-    }
-    IOLog("[sheng-pen-ble] matched vid=0x%x pid=0x%x r5=%u keys=%u/%u/%u\\n",
-          vid, pid, report5 ? 1u : 0u, kLower ? 1u : 0u, kUpper ? 1u : 0u, kFocus ? 1u : 0u);
+    IOLog("[sheng-pen-ble] matched vid=0x%x pid=0x%x r5=%u r2=%u\\n",
+          vid, pid, report5 ? 1u : 0u, report2 ? 1u : 0u);
     IOLockLock(gLock);
     ++gDiag.seen;
     gDiag.vid = vid;
     gDiag.pid = pid;
-    if (report5 || kLower || kUpper || kFocus) {
+    if (report5 || report2) {
         bool exists = false;
         for (unsigned i = 0; i < gSlotCount; ++i) {
             if (gSlots[i].device == device) { exists = true; break; }
         }
         if (!exists && gSlotCount < kMaxDevices) {
             device->retain();
-            gSlots[gSlotCount++] = {device, report5, kLower, kUpper, kFocus, vid, pid};
-            report5 = kLower = kUpper = kFocus = nullptr;
+            gSlots[gSlotCount++] = {device, report5, report2, vid, pid};
+            report5 = report2 = nullptr;
         }
         gDiag.attached = gSlotCount;
     }
     IOLockUnlock(gLock);
     OSSafeReleaseNULL(report5);
-    OSSafeReleaseNULL(kLower);
-    OSSafeReleaseNULL(kUpper);
-    OSSafeReleaseNULL(kFocus);
+    OSSafeReleaseNULL(report2);
     return true;
 }
 static bool onTerminated(void *, void *, IOService *service, IONotifier *) {
@@ -371,9 +354,21 @@ static IOReturn readDeviceAction(OSObject *, void *arg0, void *, void *, void *)
             }
         }
     }
-    if (st->keyLower && st->keyLower->getValue() != 0) st->buttons |= 1u;
-    if (st->keyUpper && st->keyUpper->getValue() != 0) st->buttons |= 2u;
-    if (st->keyFocus && st->keyFocus->getValue() != 0) st->buttons |= 4u;
+    if (st->report2) {
+        const uint64_t ts2 = st->report2->getTimeStamp();
+        if (OSData *data = st->report2->getDataValue()) {
+            const size_t len = data->getLength();
+            st->r2Len = static_cast<uint32_t>(len);
+            uint32_t btns = 0, key = 0;
+            if (sheng_pen_ble_decode_report2(static_cast<const uint8_t *>(data->getBytesNoCopy()),
+                                             len, &btns, &key)) {
+                st->hasReport2 = true;
+                st->r2Timestamp = ts2;
+                st->buttons = btns;
+                st->key = key;
+            }
+        }
+    }
     return kIOReturnSuccess;
 }
 static void start() {
@@ -418,32 +413,39 @@ static unsigned sample(uint32_t *outPressure, uint64_t *outTime, uint32_t *outBu
         local[i] = gSlots[i];
         if (local[i].device) local[i].device->retain();
         if (local[i].report5) local[i].report5->retain();
-        if (local[i].keyLower) local[i].keyLower->retain();
-        if (local[i].keyUpper) local[i].keyUpper->retain();
-        if (local[i].keyFocus) local[i].keyFocus->retain();
+        if (local[i].report2) local[i].report2->retain();
     }
     IOLockUnlock(gLock);
-    uint32_t pressure = 0, raw = 0, r5Len = 0, buttons = 0;
-    uint64_t bestTs = 0;
-    bool gotPressure = false;
+    uint32_t pressure = 0, raw = 0, r5Len = 0, r2Len = 0, buttons = 0, key = 0;
+    uint64_t bestTs = 0, bestR2Ts = 0;
+    bool gotPressure = false, gotR2 = false;
     for (unsigned i = 0; i < count; ++i) {
         IOWorkLoop *wl = local[i].device ? local[i].device->getWorkLoop() : nullptr;
         if (!wl) continue;
-        ReadState st = {local[i].report5, local[i].keyLower, local[i].keyUpper, local[i].keyFocus,
-                        local[i].pid, false, 0, 0, 0, 0, 0};
+        ReadState st = {local[i].report5, local[i].report2, local[i].pid,
+                        false, 0, 0, 0, 0, false, 0, 0, 0, 0};
         if (wl->runAction(&readDeviceAction, local[i].device, &st) == kIOReturnSuccess) {
-            buttons |= st.buttons;
             if (st.r5Len) r5Len = st.r5Len;
+            if (st.r2Len) r2Len = st.r2Len;
             if (st.hasPressure && (!gotPressure || st.timestamp >= bestTs)) {
                 gotPressure = true;
                 pressure = st.pressure;
                 raw = st.rawPressure;
                 bestTs = st.timestamp;
             }
+            if (st.hasReport2) {
+                buttons |= st.buttons;
+                if (!gotR2 || st.r2Timestamp >= bestR2Ts) {
+                    gotR2 = true;
+                    bestR2Ts = st.r2Timestamp;
+                    if (st.key) key = st.key;
+                }
+            }
         }
     }
     IOLockLock(gLock);
     if (r5Len) gDiag.r5Len = r5Len;
+    if (r2Len) gDiag.r2Len = r2Len;
     if (gotPressure) {
         gDiag.r5LastRaw = raw;
         gDiag.pressure = pressure;
@@ -460,12 +462,18 @@ static unsigned sample(uint32_t *outPressure, uint64_t *outTime, uint32_t *outBu
     } else if (!count) {
         gDiag.pressure = 0;
     }
-    const uint32_t rising = buttons & ~gPrevButtons;
-    if (rising) {
+    if (gotR2 && bestR2Ts && bestR2Ts != gLastReport2Ts) {
         ++gDiag.r2Count;
-        if (rising & 1u) gDiag.lastKey = kUsageSideLower;
-        else if (rising & 2u) gDiag.lastKey = kUsageSideUpper;
-        else if (rising & 4u) gDiag.lastKey = kUsageFocusKey;
+        gLastReport2Ts = bestR2Ts;
+        if (key) gDiag.lastKey = key;
+    } else {
+        const uint32_t rising = buttons & ~gPrevButtons;
+        if (rising) {
+            ++gDiag.r2Count;
+            if (rising & SHENG_PEN_BTN_LOWER) gDiag.lastKey = SHENG_PEN_KEY_LOWER;
+            else if (rising & SHENG_PEN_BTN_UPPER) gDiag.lastKey = SHENG_PEN_KEY_UPPER;
+            else if (rising & SHENG_PEN_BTN_FOCUS) gDiag.lastKey = SHENG_PEN_KEY_FOCUS;
+        }
     }
     gPrevButtons = count ? buttons : 0u;
     IOLockUnlock(gLock);
@@ -528,7 +536,7 @@ static void copyDiag(ShengPenBleDiag *out) {
         "    static IOReturn penAction(OSObject *owner,void *payload,void *,void *,void *) {\n"
         "        auto *self=static_cast<NativeHidInput *>(owner);\n"
         "        if(!self->hasEventDriverCached())return kIOReturnNotReady;\n"
-        "        auto *buf=IOBufferMemoryDescriptor::withBytes(payload,10,kIODirectionNone);\n"
+        "        auto *buf=IOBufferMemoryDescriptor::withBytes(payload,12,kIODirectionNone);\n"
         "        const IOReturn res=buf ? self->submitReport(buf) : kIOReturnNoMemory;\n"
         "        OSSafeReleaseNULL(buf);\n"
         "        return res;\n"
@@ -551,9 +559,9 @@ static void copyDiag(ShengPenBleDiag *out) {
         "        const unsigned hy=transformCoordinate(y,20320);\n"
         "        const bool inRange=(flags&1u)!=0u;\n"
         "        const bool contact=(flags&3u)==3u && pressure>0u;\n"
-        "        if(pressure>8191u)pressure=8191u;\n"
-        "        if(tx<-70)tx=-70; else if(tx>70)tx=70;\n"
-        "        if(ty<-70)ty=-70; else if(ty>70)ty=70;\n"
+        "        if(pressure>4095u)pressure=4095u;\n"
+        "        const uint16_t utx=static_cast<uint16_t>(sheng_pen_scale_tilt_s16(tx));\n"
+        "        const uint16_t uty=static_cast<uint16_t>(sheng_pen_scale_tilt_s16(ty));\n"
         "        auto *pointer=(penMode==3u) ? __atomic_load_n(&penPointerDevice,__ATOMIC_ACQUIRE) : nullptr;\n"
         "        if(pointer && contact) {\n"
         "            PenPointerSample sample{hx,hy,true,true};\n"
@@ -563,13 +571,13 @@ static void copyDiag(ShengPenBleDiag *out) {
         "            PenPointerSample sample{hx,hy,inRange,false};\n"
         "            pointer->inputLoop->runAction(&NativeHidInput::penPointerAction,pointer,&sample);\n"
         "        }\n"
-        "        unsigned char report[10]={\n"
+        "        unsigned char report[12]={\n"
         "            4u, static_cast<unsigned char>(flags & 0x0fu),\n"
         "            static_cast<unsigned char>(hx), static_cast<unsigned char>(hx>>8),\n"
         "            static_cast<unsigned char>(hy), static_cast<unsigned char>(hy>>8),\n"
         "            static_cast<unsigned char>(pressure), static_cast<unsigned char>(pressure>>8),\n"
-        "            static_cast<unsigned char>(static_cast<int8_t>(tx)),\n"
-        "            static_cast<unsigned char>(static_cast<int8_t>(ty))\n"
+        "            static_cast<unsigned char>(utx), static_cast<unsigned char>(utx>>8),\n"
+        "            static_cast<unsigned char>(uty), static_cast<unsigned char>(uty>>8)\n"
         "        };\n"
         "        return inputLoop->runAction(&NativeHidInput::penAction,this,report)==kIOReturnSuccess;\n"
         "    }\n"
@@ -745,6 +753,11 @@ static void copyDiag(ShengPenBleDiag *out) {
         "    auto *device = __atomic_load_n(&penDevice,__ATOMIC_ACQUIRE);\n"
         "    return device && device->sendPen(x,y,pressure,flags,tx,ty);\n"
         "}\n"
+        "extern \"C\" void native_hid_pen_ble_start(void) {\n"
+        "#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API\n"
+        "    penBle::start();\n"
+        "#endif\n"
+        "}\n"
         "extern \"C\" bool native_hid_pen_ble_sample(uint32_t *pressure,uint64_t *pressureTime,uint32_t *buttons) {\n"
         "#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API\n"
         "    return penBle::sample(pressure,pressureTime,buttons) > 0u;\n"
@@ -768,7 +781,7 @@ static void copyDiag(ShengPenBleDiag *out) {
 
 
 def patch_hid_probe(device: Path) -> None:
-    """Wire touch-pen=<1|2|3> device allocation in HidInputProbe.cpp."""
+    """Wire touch-pen=<1..5> allocation (NativeHidInput modes 1..3 & ShengPenHidService modes 4..5)."""
     hid_probe = device / "package/HidInputProbe.cpp"
 
     replace_once(
@@ -778,8 +791,11 @@ def patch_hid_probe(device: Path) -> None:
         "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
         "extern \"C\" IOService *native_hid_pen_allocate(unsigned) __attribute__((weak_import));\n"
         "extern \"C\" IOService *native_hid_pen_pointer_allocate(void) __attribute__((weak_import));\n"
+        "extern \"C\" void native_hid_pen_ble_start(void) __attribute__((weak_import));\n"
+        "extern \"C\" void sheng_pen_hid_static_init(void) __asm__(\"__GLOBAL__sub_I_ShengPenHidService.cpp\") __attribute__((weak_import));\n"
+        "extern \"C\" IOService *sheng_pen_hid_allocate(unsigned, unsigned, unsigned) __attribute__((weak_import));\n"
         "#endif\n",
-        "HidInputProbe.cpp declare pen allocators",
+        "HidInputProbe.cpp declare pen & ShengPenHidService allocators",
     )
 
     replace_once(
@@ -818,6 +834,40 @@ def patch_hid_probe(device: Path) -> None:
         "HidInputProbe.cpp allocate penOnly (modes 1/2/3) & penPointerOnly (mode 3)",
     )
 
+    replace_once(
+        hid_probe,
+        "        OSSafeReleaseNULL(resource);OSSafeReleaseNULL(match);\n",
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "        unsigned penSvcMode = 0;\n"
+        "        if (resource && native_hid_class_sizes[2] == 200 &&\n"
+        "            &sheng_pen_hid_static_init && &sheng_pen_hid_allocate &&\n"
+        "            PE_parse_boot_argn(\"touch-pen\", &penSvcMode, sizeof(penSvcMode)) &&\n"
+        "            (penSvcMode == 4u || penSvcMode == 5u)) {\n"
+        "            unsigned penModel = 1u, penPmax = 0u, penTiltScale = 0u;\n"
+        "            PE_parse_boot_argn(\"touch-pen-model\", &penModel, sizeof(penModel));\n"
+        "            PE_parse_boot_argn(\"touch-pen-pmax\", &penPmax, sizeof(penPmax));\n"
+        "            PE_parse_boot_argn(\"touch-pen-tilt-scale\", &penTiltScale, sizeof(penTiltScale));\n"
+        "            if (penPmax == 0u) penPmax = (penModel == 2u) ? 8191u : 4095u;\n"
+        "            void *penHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);\n"
+        "            if (penHandle) {\n"
+        "                sheng_pen_hid_static_init();\n"
+        "                if (OSMetaClass::postModLoad(penHandle) == 0) {\n"
+        "                    IOService *penSvc = sheng_pen_hid_allocate(penSvcMode, penPmax, penTiltScale);\n"
+        "                    const bool penSvcAttached = penSvc && penSvc->metaCast(\"IOHIDEventService\") && penSvc->init() && penSvc->attach(resource);\n"
+        "                    if (!penSvcAttached || !penSvc->start(resource)) {\n"
+        "                        if (penSvcAttached) penSvc->detach(resource);\n"
+        "                        OSSafeReleaseNULL(penSvc);\n"
+        "                    } else if (&native_hid_pen_ble_start) {\n"
+        "                        native_hid_pen_ble_start();\n"
+        "                    }\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "#endif\n"
+        "        OSSafeReleaseNULL(resource);OSSafeReleaseNULL(match);\n",
+        "HidInputProbe.cpp allocate ShengPenHidService (modes 4/5) and start penBle",
+    )
+
 
 def patch_touch_probe(device: Path) -> None:
     """Wire opt-in M80p 0x1d decoder, stroke machine, palm cooldown & diag into TouchProbe.cpp."""
@@ -838,6 +888,9 @@ def patch_touch_probe(device: Path) -> None:
         "#include \"../drivers/ShengHidInput/PenBlePressure.h\"\n"
         "extern \"C\" {\n"
         "bool native_hid_pen_report(int x,int y,unsigned pressure,unsigned flags,int tx,int ty) __attribute__((weak_import));\n"
+        "int sheng_pen_hid_report(int x,int y,unsigned pressure,unsigned flags,int tx,int ty) __attribute__((weak_import));\n"
+        "int sheng_pen_hid_active(void) __attribute__((weak_import));\n"
+        "uint32_t sheng_pen_hid_event_count(void) __attribute__((weak_import));\n"
         "bool native_hid_pen_ble_sample(uint32_t *pressure,uint64_t *pressureTime,uint32_t *buttons) __attribute__((weak_import));\n"
         "void native_hid_pen_ble_diag(struct ShengPenBleDiag *out) __attribute__((weak_import));\n"
         "}\n"
@@ -867,13 +920,16 @@ def patch_touch_probe(device: Path) -> None:
         "    if (!mode) { buf[0] = '\\0'; return 0; }\n"
         "    ShengPenBleDiag ble = {};\n"
         "    if (&native_hid_pen_ble_diag) native_hid_pen_ble_diag(&ble);\n"
+        "    const uint32_t svcOn = (&sheng_pen_hid_active && sheng_pen_hid_active()) ? 1u : 0u;\n"
+        "    const uint32_t svcEv = &sheng_pen_hid_event_count ? sheng_pen_hid_event_count() : 0u;\n"
         "    int n = snprintf(buf, cap,\n"
-        "        \"mode=%u init=%u m=%u cmd=%d f1d=%u dec=%u rng=%u tip=%u xy=%d,%d tilt=%d,%d palm=%u \"\n"
-        "        \"ble=%u/%u r5=%u len=%u raw=%u r2=%u key=0x%x p=%u pmax=%u dt=%ums\",\n"
+        "        \"mode=%u init=%u m=%u cmd=%d svc=%u ev=%u f1d=%u dec=%u rng=%u tip=%u xy=%d,%d tilt=%d,%d palm=%u \"\n"
+        "        \"ble=%u/%u r5=%u len=%u raw=%u r2=%u r2len=%u key=0x%x p=%u pmax=%u dt=%ums\",\n"
         "        mode,\n"
         "        __atomic_load_n(&gPenDiag.initMode, __ATOMIC_RELAXED),\n"
         "        __atomic_load_n(&gPenDiag.model, __ATOMIC_RELAXED),\n"
         "        __atomic_load_n(&gPenDiag.cmdRc, __ATOMIC_RELAXED),\n"
+        "        svcOn, svcEv,\n"
         "        __atomic_load_n(&gPenDiag.frames1d, __ATOMIC_RELAXED),\n"
         "        __atomic_load_n(&gPenDiag.decoded, __ATOMIC_RELAXED),\n"
         "        __atomic_load_n(&gPenDiag.inRange, __ATOMIC_RELAXED),\n"
@@ -884,7 +940,7 @@ def patch_touch_probe(device: Path) -> None:
         "        __atomic_load_n(&gPenDiag.tiltY, __ATOMIC_RELAXED),\n"
         "        __atomic_load_n(&gPenDiag.palmDrop, __ATOMIC_RELAXED),\n"
         "        ble.seen, ble.attached, ble.r5Count, ble.r5Len, ble.r5LastRaw,\n"
-        "        ble.r2Count, ble.lastKey, ble.pressure, ble.pMax, ble.bleDtMs);\n"
+        "        ble.r2Count, ble.r2Len, ble.lastKey, ble.pressure, ble.pMax, ble.bleDtMs);\n"
         "    if (n <= 0) { buf[0] = '\\0'; return 0; }\n"
         "    return (size_t)n < cap ? (size_t)n : cap - 1u;\n"
         "}\n"
@@ -907,7 +963,7 @@ def patch_touch_probe(device: Path) -> None:
         "        (void)penModel;\n"
         "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
         "        PE_parse_boot_argn(\"touch-pen\", &penMode, sizeof penMode);\n"
-        "        if (penMode > 3u) penMode = 0u;\n"
+        "        if (penMode > 5u) penMode = 0u;\n"
         "        PE_parse_boot_argn(\"touch-pen-init\", &penInit, sizeof penInit);\n"
         "        if (penInit > 1u) penInit = 0u;\n"
         "        PE_parse_boot_argn(\"touch-pen-model\", &penModel, sizeof penModel);\n"
@@ -985,6 +1041,11 @@ def patch_touch_probe(device: Path) -> None:
         "        penStroke::StrokeState penStrokeState = {};\n"
         "        shengPen::PalmCooldown penPalmCooldown = {};\n"
         "        uint64_t lastPenPollNs = 0;\n"
+        "        unsigned penIdleBleDiv = 0;\n"
+        "        const auto dispatchPenReport = [&](int x, int y, unsigned pressure, unsigned flags, int tx, int ty) -> bool {\n"
+        "            if (penMode >= 4u) return &sheng_pen_hid_report && sheng_pen_hid_report(x, y, pressure, flags, tx, ty) != 0;\n"
+        "            return &native_hid_pen_report && native_hid_pen_report(x, y, pressure, flags, tx, ty);\n"
+        "        };\n"
         "        const auto samplePenBle = [&](uint32_t &outP, uint64_t &outNs, uint32_t &outBtns, bool &outConn) {\n"
         "            uint32_t bp = 0, bb = 0;\n"
         "            uint64_t bticks = 0;\n"
@@ -995,7 +1056,7 @@ def patch_touch_probe(device: Path) -> None:
         "        };\n"
         "        const auto emitPenOutput = [&](const penStroke::Output &out, uint32_t btns, bool wasInRange) {\n"
         "            if (out.action == penStroke::Action::ReleaseRange) {\n"
-        "                if (&native_hid_pen_report) native_hid_pen_report(out.x, out.y, 0u, 0u, 0, 0);\n"
+        "                (void)dispatchPenReport(out.x, out.y, 0u, 0u, 0, 0);\n"
         "                __atomic_store_n(&gPenDiag.inRange, 0u, __ATOMIC_RELAXED);\n"
         "                __atomic_store_n(&gPenDiag.contact, 0u, __ATOMIC_RELAXED);\n"
         "            } else if (out.action == penStroke::Action::Emit) {\n"
@@ -1007,8 +1068,7 @@ def patch_touch_probe(device: Path) -> None:
         "                __atomic_store_n(&gPenDiag.tipY, out.y, __ATOMIC_RELAXED);\n"
         "                __atomic_store_n(&gPenDiag.tiltX, out.tx, __ATOMIC_RELAXED);\n"
         "                __atomic_store_n(&gPenDiag.tiltY, out.ty, __ATOMIC_RELAXED);\n"
-        "                const bool sent = &native_hid_pen_report &&\n"
-        "                    native_hid_pen_report(out.x, out.y, out.pressure, flags, out.tx, out.ty);\n"
+        "                const bool sent = dispatchPenReport(out.x, out.y, out.pressure, flags, out.tx, out.ty);\n"
         "                if (sent) touchTickleUserActivity();\n"
         "                if (!sent && !wasInRange) penStrokeState.inRange = false;\n"
         "            }\n"
@@ -1016,7 +1076,7 @@ def patch_touch_probe(device: Path) -> None:
         "        const auto releasePen = [&]() {\n"
         "            const auto out = penStrokeState.releaseRange();\n"
         "            if (out.action == penStroke::Action::ReleaseRange) {\n"
-        "                if (&native_hid_pen_report) native_hid_pen_report(out.x, out.y, 0u, 0u, 0, 0);\n"
+        "                (void)dispatchPenReport(out.x, out.y, 0u, 0u, 0, 0);\n"
         "                __atomic_store_n(&gPenDiag.inRange, 0u, __ATOMIC_RELAXED);\n"
         "                __atomic_store_n(&gPenDiag.contact, 0u, __ATOMIC_RELAXED);\n"
         "            }\n"
@@ -1251,6 +1311,12 @@ def patch_touch_probe(device: Path) -> None:
         "                    if (penStrokeState.inRange) releasePen();\n"
         "                    penStream = false;\n"
         "                    penPalmCooldown.arm(exitNs);\n"
+        "                }\n"
+        "                if (penMode != 0u && (++penIdleBleDiv & 15u) == 0u) {\n"
+        "                    uint32_t bp = 0, bb = 0;\n"
+        "                    uint64_t bns = 0;\n"
+        "                    bool bconn = false;\n"
+        "                    samplePenBle(bp, bns, bb, bconn);\n"
         "                }\n"
         "#endif\n"
         "                if (type != 2 && type != 4) break;\n"
@@ -1524,7 +1590,7 @@ def patch_sheng_battery(device: Path) -> None:
         "        pen_power_init(&penPower);\n"
         "        uint32_t penArg = 0;\n"
         "        PE_parse_boot_argn(\"touch-pen\", &penArg, sizeof penArg);\n"
-        "        penPowerEnabled = (penArg >= 1u && penArg <= 3u);\n"
+        "        penPowerEnabled = (penArg >= 1u && penArg <= 5u);\n"
         "        if (penPowerEnabled) {\n"
         "            penTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::penAction);\n"
         "            if (!penTimer || loop->addEventSource(penTimer) != kIOReturnSuccess) {\n"
@@ -1538,14 +1604,166 @@ def patch_sheng_battery(device: Path) -> None:
 
 
 def patch_build_scripts(device: Path) -> None:
-    """Register new stylus headers in build-gop-legacy-display-27.py source tracking."""
+    """Copy ShengPenHidService & wire PAC-verified compilation into build-gop-legacy-display-27.py."""
+    copy_asset(ASSETS / "ShengPenHidCore.h", device / "package/ShengPenHidCore.h", "ShengPenHidCore.h")
+    copy_asset(ASSETS / "ShengPenHidService.h", device / "package/ShengPenHidService.h", "ShengPenHidService.h")
+    copy_asset(ASSETS / "ShengPenHidService.cpp", device / "package/ShengPenHidService.cpp", "ShengPenHidService.cpp")
+
     gop = device / "scripts/build-gop-legacy-display-27.py"
+    replace_once(
+        gop,
+        "        'enum {\\n'\n"
+        "        '    kIOHIDEventTypeNULL = 0,\\n'\n"
+        "        '    kIOHIDEventTypeAmbientLightSensor = 12,\\n'\n"
+        "        '};\\n'\n",
+        "        'enum {\\n'\n"
+        "        '    kIOHIDEventTypeNULL = 0,\\n'\n"
+        "        '    kIOHIDEventTypeDigitizer = 11,\\n'\n"
+        "        '    kIOHIDEventTypeAmbientLightSensor = 12,\\n'\n"
+        "        '};\\n'\n",
+        "build-gop-legacy-display-27.py add kIOHIDEventTypeDigitizer to IOHIDEventTypes.h",
+    )
+    replace_once(
+        gop,
+        "    als_hid_command += ['-Oz', '-I', str(ROOT / 'kits/sheng'), '-I', str(ALS_HID_DIR / 'include')]\n"
+        "    run(als_hid_command, cwd=r['directory'])\n"
+        "    als_hid_raw = (ALS_HID_DIR / 'ShengAlsHidService.o').read_bytes()\n"
+        "    als_hid_found = object_symbols(als_hid_raw)\n"
+        "    als_hid_vtables = [n for n, _, k in als_hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]\n"
+        "    als_hid_bindings = {n: int(v, 16) + slide for n, v in als_hid_abi['bindings'].items()}\n"
+        "    als_by_div = {}\n"
+        "    for idx, (_, d) in enumerate(als_hid_slots):\n"
+        "        als_by_div.setdefault(d, []).append(idx)\n"
+        "    als_slot_of = {}\n"
+        "    for vt_name in als_hid_vtables:\n"
+        "        for idx, entry in enumerate(object_vtable(als_hid_raw, als_hid_found, vt_name, len(als_hid_slots))):\n"
+        "            if entry and '17IOHIDEventService' in entry[0]:\n"
+        "                require(als_slot_of.setdefault(entry[0], idx) == idx, f'{entry[0]}: one slot in ShengAlsHidService vtable')\n"
+        "    for name in sorted({n for n, _, k in als_hid_found if k == 1 and ('17IOHIDEventService' in n)} - set(als_hid_bindings)):\n"
+        "        if name in als_slot_of:\n"
+        "            slot = als_slot_of[name]\n"
+        "        else:\n"
+        "            matches = als_by_div.get(discriminator(name[1:]), [])\n"
+        "            require(len(matches) == 1, f'{name}: one original IOHIDEventService slot with its discriminator')\n"
+        "            slot = matches[0]\n"
+        "        require(slot not in als_hid_pure, f'{name}: not an abstract original slot')\n"
+        "        als_hid_bindings[name] = als_hid_slots[slot][0] + slide\n"
+        "    for vt_name in als_hid_vtables:\n"
+        "        entries = object_vtable(als_hid_raw, als_hid_found, vt_name, len(als_hid_slots))\n"
+        "        require(all(entries), f'{vt_name}: at least the {len(als_hid_slots)} IOHIDEventService entries')\n"
+        "        for idx, (name, word) in enumerate(entries):\n"
+        "            require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == als_hid_slots[idx][1],\n"
+        "                    f'{vt_name} slot {idx} ({name}) signed with the original diversity {als_hid_slots[idx][1]:#x}')\n"
+        "            if '17IOHIDEventService' in name:\n"
+        "                require(als_hid_bindings.get(name) == als_hid_slots[idx][0] + slide, f'{vt_name} slot {idx} ({name}) is the original entry')\n"
+        "    ALS_HID_DATA = {'__ZN17IOHIDEventService10gMetaClassE', '__ZTV17IOHIDEventService'}\n"
+        "    als_text, als_addrs = '.text\\n.p2align 2\\n', ''\n"
+        "    for name, va in sorted(als_hid_bindings.items()):\n"
+        "        if name in hid_bindings:\n"
+        "            continue\n"
+        "        if name in ALS_HID_DATA:\n"
+        "            als_addrs += f'.globl {name}\\n.set {name}, {va:#x}\\n'\n"
+        "        else:\n"
+        "            als_addrs += f'.globl {name}.original\\n.set {name}.original, {va:#x}\\n'\n"
+        "            als_text += f'.globl {name}\\n{name}:\\n bti c\\n b {name}.original\\n'\n"
+        "    (ALS_HID_DIR / 'als-hid-bindings.S').write_text(als_text)\n"
+        "    (ALS_HID_DIR / 'als-hid-addresses.S').write_text(als_addrs)\n"
+        "    for stem in ('als-hid-bindings', 'als-hid-addresses'):\n"
+        "        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ALS_HID_DIR / (stem + '.S'), '-o', ALS_HID_DIR / (stem + '.o')])\n"
+        "    als_hid_late = ALS_HID_DIR / 'ShengAlsHidService.late.o'\n"
+        "    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengAlsHidService.cpp',\n"
+        "         ALS_HID_DIR / 'ShengAlsHidService.o', als_hid_late])\n"
+        "    input_objects += [als_hid_late, ALS_HID_DIR / 'als-hid-bindings.o', ALS_HID_DIR / 'als-hid-addresses.o']\n"
+        "    print(f'HID ALS: {len(als_hid_bindings)} original IOHIDEventService bindings, vtables {als_hid_vtables} match the original diversities')\n",
+        "    als_hid_command += ['-Oz', '-I', str(ROOT / 'kits/sheng'), '-I', str(ALS_HID_DIR / 'include')]\n"
+        "    run(als_hid_command, cwd=r['directory'])\n"
+        "    pen_hid_src = ROOT / 'kits/sheng/ShengPenHidService.cpp'\n"
+        "    has_pen_hid = pen_hid_src.is_file()\n"
+        "    if has_pen_hid:\n"
+        "        pen_hid_command = [\n"
+        "            str(pen_hid_src) if x == str(ROOT / 'kits/sheng/ShengAlsHidService.cpp') else\n"
+        "            str(ALS_HID_DIR / 'ShengPenHidService.o') if x == str(ALS_HID_DIR / 'ShengAlsHidService.o') else\n"
+        "            str(ALS_HID_DIR / 'ShengPenHidService.d') if x == str(ALS_HID_DIR / 'ShengAlsHidService.d') else x\n"
+        "            for x in als_hid_command\n"
+        "        ]\n"
+        "        run(pen_hid_command, cwd=r['directory'])\n"
+        "    als_hid_bindings = {n: int(v, 16) + slide for n, v in als_hid_abi['bindings'].items()}\n"
+        "    if has_pen_hid and BUILD == '26C5035r':\n"
+        "        # Verified 26C5035r com.apple.iokit.IOHIDFamily unslid exports for ShengPenHidService.\n"
+        "        for _sym, _unslid in (\n"
+        "            ('__ZN10IOHIDEvent14digitizerEventEyjjbjiiiiiij', 0xfffffe000ab65a74),\n"
+        "            ('__ZN10IOHIDEvent15setIntegerValueEjij', 0xfffffe000ab6a83c),\n"
+        "            ('__ZN10IOHIDEvent13setFixedValueEjij', 0xfffffe000ab6c0ac),\n"
+        "            ('__ZN10IOHIDEvent11appendChildEPS_', 0xfffffe000ab6672c),\n"
+        "        ):\n"
+        "            als_hid_bindings.setdefault(_sym, _unslid + slide)\n"
+        "    als_by_div = {}\n"
+        "    for idx, (_, d) in enumerate(als_hid_slots):\n"
+        "        als_by_div.setdefault(d, []).append(idx)\n"
+        "    als_hid_vtables = []\n"
+        "    ev_svc_objs = [('ShengAlsHidService', ALS_HID_DIR / 'ShengAlsHidService.o')]\n"
+        "    if has_pen_hid:\n"
+        "        ev_svc_objs.append(('ShengPenHidService', ALS_HID_DIR / 'ShengPenHidService.o'))\n"
+        "    for svc_stem, obj_path in ev_svc_objs:\n"
+        "        obj_raw = obj_path.read_bytes()\n"
+        "        obj_found = object_symbols(obj_raw)\n"
+        "        vtables = [n for n, _, k in obj_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]\n"
+        "        als_slot_of = {}\n"
+        "        for vt_name in vtables:\n"
+        "            for idx, entry in enumerate(object_vtable(obj_raw, obj_found, vt_name, len(als_hid_slots))):\n"
+        "                if entry and '17IOHIDEventService' in entry[0]:\n"
+        "                    require(als_slot_of.setdefault(entry[0], idx) == idx, f'{entry[0]}: one slot in {svc_stem} vtable')\n"
+        "        for name in sorted({n for n, _, k in obj_found if k == 1 and ('17IOHIDEventService' in n)} - set(als_hid_bindings)):\n"
+        "            if name in als_slot_of:\n"
+        "                slot = als_slot_of[name]\n"
+        "            else:\n"
+        "                matches = als_by_div.get(discriminator(name[1:]), [])\n"
+        "                require(len(matches) == 1, f'{name}: one original IOHIDEventService slot with its discriminator')\n"
+        "                slot = matches[0]\n"
+        "            require(slot not in als_hid_pure, f'{name}: not an abstract original slot')\n"
+        "            als_hid_bindings[name] = als_hid_slots[slot][0] + slide\n"
+        "        for vt_name in vtables:\n"
+        "            entries = object_vtable(obj_raw, obj_found, vt_name, len(als_hid_slots))\n"
+        "            require(all(entries), f'{vt_name}: at least the {len(als_hid_slots)} IOHIDEventService entries')\n"
+        "            for idx, (name, word) in enumerate(entries):\n"
+        "                require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == als_hid_slots[idx][1],\n"
+        "                        f'{vt_name} slot {idx} ({name}) signed with the original diversity {als_hid_slots[idx][1]:#x}')\n"
+        "                if '17IOHIDEventService' in name:\n"
+        "                    require(als_hid_bindings.get(name) == als_hid_slots[idx][0] + slide, f'{vt_name} slot {idx} ({name}) is the original entry')\n"
+        "        als_hid_vtables += vtables\n"
+        "    ALS_HID_DATA = {'__ZN17IOHIDEventService10gMetaClassE', '__ZTV17IOHIDEventService'}\n"
+        "    als_text, als_addrs = '.text\\n.p2align 2\\n', ''\n"
+        "    for name, va in sorted(als_hid_bindings.items()):\n"
+        "        if name in hid_bindings:\n"
+        "            continue\n"
+        "        if name in ALS_HID_DATA:\n"
+        "            als_addrs += f'.globl {name}\\n.set {name}, {va:#x}\\n'\n"
+        "        else:\n"
+        "            als_addrs += f'.globl {name}.original\\n.set {name}.original, {va:#x}\\n'\n"
+        "            als_text += f'.globl {name}\\n{name}:\\n bti c\\n b {name}.original\\n'\n"
+        "    (ALS_HID_DIR / 'als-hid-bindings.S').write_text(als_text)\n"
+        "    (ALS_HID_DIR / 'als-hid-addresses.S').write_text(als_addrs)\n"
+        "    for stem in ('als-hid-bindings', 'als-hid-addresses'):\n"
+        "        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ALS_HID_DIR / (stem + '.S'), '-o', ALS_HID_DIR / (stem + '.o')])\n"
+        "    als_hid_late = ALS_HID_DIR / 'ShengAlsHidService.late.o'\n"
+        "    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengAlsHidService.cpp',\n"
+        "         ALS_HID_DIR / 'ShengAlsHidService.o', als_hid_late])\n"
+        "    input_objects += [als_hid_late, ALS_HID_DIR / 'als-hid-bindings.o', ALS_HID_DIR / 'als-hid-addresses.o']\n"
+        "    if has_pen_hid:\n"
+        "        pen_hid_late = ALS_HID_DIR / 'ShengPenHidService.late.o'\n"
+        "        run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengPenHidService.cpp',\n"
+        "             ALS_HID_DIR / 'ShengPenHidService.o', pen_hid_late])\n"
+        "        input_objects.append(pen_hid_late)\n"
+        "    print(f'HID EventServices: {len(als_hid_bindings)} original bindings, vtables {als_hid_vtables} match the original diversities')\n",
+        "build-gop-legacy-display-27.py compile & PAC-verify ShengPenHidService alongside ShengAlsHidService",
+    )
     replace_once(
         gop,
         "            'ShengBattery.cpp', 'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengAdc5Gen3.h', 'ShengChargeThermal.h',\n",
         "            'ShengBattery.cpp', 'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengAdc5Gen3.h', 'ShengChargeThermal.h',\n"
-        "            'ShengPenPower.h', 'TouchPen.h', 'TouchPenStroke.h',\n",
-        "build-gop-legacy-display-27.py track stylus headers in sources",
+        "            'ShengPenPower.h', 'TouchPen.h', 'TouchPenStroke.h',\n"
+        "            'ShengPenHidCore.h', 'ShengPenHidService.h', 'ShengPenHidService.cpp',\n",
+        "build-gop-legacy-display-27.py track stylus headers & ShengPenHidService in sources",
     )
 
 

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "../assets/stylus-m80p/PenBlePressure.h"
+#include "../assets/stylus-m80p/ShengPenHidCore.h"
 #include "../assets/stylus-m80p/ShengPenPower.h"
 #include "../assets/stylus-m80p/TouchPen.h"
 #include "../assets/stylus-m80p/TouchPenStroke.h"
@@ -172,6 +173,99 @@ static void test_pen_ble_pressure() {
     printf("[PASS] test_pen_ble_pressure\n");
 }
 
+static void test_pen_ble_report2() {
+    uint32_t btns = 0, key = 0;
+
+    // 1. Report-ID-prefixed [0x02, key] (macOS IOHIDUserDevice InputReportElements format)
+    uint8_t rLower[2] = {0x02, 0x4e};
+    assert(sheng_pen_ble_decode_report2(rLower, sizeof(rLower), &btns, &key) == 1);
+    assert(btns == SHENG_PEN_BTN_LOWER && key == SHENG_PEN_KEY_LOWER);
+
+    uint8_t rUpper[2] = {0x02, 0x4b};
+    assert(sheng_pen_ble_decode_report2(rUpper, sizeof(rUpper), &btns, &key) == 1);
+    assert(btns == SHENG_PEN_BTN_UPPER && key == SHENG_PEN_KEY_UPPER);
+
+    uint8_t rFocus[2] = {0x02, 0x6e};
+    assert(sheng_pen_ble_decode_report2(rFocus, sizeof(rFocus), &btns, &key) == 1);
+    assert(btns == SHENG_PEN_BTN_FOCUS && key == SHENG_PEN_KEY_FOCUS);
+
+    // 2. Release report [0x02, 0x00] -> valid decode with btns=0, key=0
+    uint8_t rRel[2] = {0x02, 0x00};
+    assert(sheng_pen_ble_decode_report2(rRel, sizeof(rRel), &btns, &key) == 1);
+    assert(btns == 0u && key == 0u);
+
+    // 3. Unprefixed 1-byte [0x4e]
+    uint8_t rUnpref[1] = {0x4e};
+    assert(sheng_pen_ble_decode_report2(rUnpref, sizeof(rUnpref), &btns, &key) == 1);
+    assert(btns == SHENG_PEN_BTN_LOWER && key == SHENG_PEN_KEY_LOWER);
+
+    // 4. Multi-key array report [0x02, 0x4e, 0x4b]
+    uint8_t rMulti[3] = {0x02, 0x4e, 0x4b};
+    assert(sheng_pen_ble_decode_report2(rMulti, sizeof(rMulti), &btns, &key) == 1);
+    assert(btns == (SHENG_PEN_BTN_LOWER | SHENG_PEN_BTN_UPPER) && key == SHENG_PEN_KEY_LOWER);
+
+    // 5. Invalid / empty / NULL buffers
+    assert(sheng_pen_ble_decode_report2(nullptr, 2, &btns, &key) == 0);
+    assert(sheng_pen_ble_decode_report2(rLower, 0, &btns, &key) == 0);
+    assert(sheng_pen_ble_decode_report2(rLower, 2, nullptr, &key) == 0);
+
+    printf("[PASS] test_pen_ble_report2\n");
+}
+
+static void test_sheng_pen_hid_core() {
+    // Axis scaling 0..30479 -> 0..0x10000
+    assert(sheng_pen_scale_axis_fixed(-10, SHENG_PEN_RAW_X_MAX) == 0);
+    assert(sheng_pen_scale_axis_fixed(0, SHENG_PEN_RAW_X_MAX) == 0);
+    assert(sheng_pen_scale_axis_fixed(SHENG_PEN_RAW_X_MAX, SHENG_PEN_RAW_X_MAX) == 0x10000);
+    assert(sheng_pen_scale_axis_fixed(SHENG_PEN_RAW_X_MAX + 50, SHENG_PEN_RAW_X_MAX) == 0x10000);
+    int32_t midX = sheng_pen_scale_axis_fixed(SHENG_PEN_RAW_X_MAX / 2, SHENG_PEN_RAW_X_MAX);
+    assert(midX >= 0x7ff0 && midX <= 0x8010);
+
+    // Pressure scaling 0..4095 -> 0..0x10000
+    assert(sheng_pen_scale_pressure_fixed(0u, 4095u) == 0);
+    assert(sheng_pen_scale_pressure_fixed(4095u, 4095u) == 0x10000);
+    assert(sheng_pen_scale_pressure_fixed(6000u, 4095u) == 0x10000);
+    int32_t halfP = sheng_pen_scale_pressure_fixed(2048u, 4095u);
+    assert(halfP >= 0x7ff0 && halfP <= 0x8020);
+
+    // Independent X/Y tilt scaling across all 3 tilt-scale modes
+    // Mode 0 (normalized deg / 90.0 in 16.16 fixed): 45 deg -> 0.5 (0x8000), -45 deg -> -0x8000
+    assert(sheng_pen_scale_tilt_fixed(45, SHENG_PEN_TILT_SCALE_NORM) == 32768);
+    assert(sheng_pen_scale_tilt_fixed(-45, SHENG_PEN_TILT_SCALE_NORM) == -32768);
+    // Clamping at +-70 deg
+    assert(sheng_pen_scale_tilt_fixed(90, SHENG_PEN_TILT_SCALE_NORM) ==
+           sheng_pen_scale_tilt_fixed(70, SHENG_PEN_TILT_SCALE_NORM));
+    // Mode 1 (raw degrees in 16.16 fixed): 68 deg -> 68 << 16, -11 deg -> -11 << 16
+    assert(sheng_pen_scale_tilt_fixed(68, SHENG_PEN_TILT_SCALE_DEG) == (68 * 65536));
+    assert(sheng_pen_scale_tilt_fixed(-11, SHENG_PEN_TILT_SCALE_DEG) == (-11 * 65536));
+    // Mode 2 (deg * 32767 / 90 in 16.16 fixed)
+    assert(sheng_pen_scale_tilt_fixed(45, SHENG_PEN_TILT_SCALE_S16) == (16383 * 65536));
+    // 16-bit HID descriptor tilt helper (tx * 32767 / 90)
+    assert(sheng_pen_scale_tilt_s16(0) == 0);
+    assert(sheng_pen_scale_tilt_s16(45) == 16383);
+    assert(sheng_pen_scale_tilt_s16(-45) == -16383);
+    assert(sheng_pen_scale_tilt_s16(70) == 25485);
+    assert(sheng_pen_scale_tilt_s16(90) == 25485); // clamped to 70 deg
+
+    // Button mask & event mask helpers
+    assert(sheng_pen_hid_button_mask(0x01u, 0) == 0u);
+    assert(sheng_pen_hid_button_mask(0x03u, 1) == 1u);
+    assert(sheng_pen_hid_button_mask(0x07u, 1) == 3u); // tip + lower barrel
+    assert(sheng_pen_hid_button_mask(0x0du, 0) == 6u); // lower + upper barrel while hovering
+    uint32_t em = sheng_pen_hid_event_mask(1, 0, 1, 0, 1, 1);
+    assert(em == (SHENG_HID_DIG_EVENT_RANGE | SHENG_HID_DIG_EVENT_TOUCH |
+                  SHENG_HID_DIG_EVENT_POSITION | SHENG_HID_DIG_EVENT_ATTRIBUTE));
+
+    // Deterministic UUID formatting (RFC 4122 v4 layout)
+    char u1[37], u2[37];
+    sheng_pen_format_container_uuid(0x0123456789abcdefULL, u1);
+    sheng_pen_format_container_uuid(0x0123456789abcdefULL, u2);
+    assert(strlen(u1) == 36u && strcmp(u1, u2) == 0);
+    assert(u1[8] == '-' && u1[13] == '-' && u1[14] == '4' && u1[18] == '-' && u1[23] == '-');
+
+    printf("[PASS] test_sheng_pen_hid_core\n");
+}
+
 static void test_pen_stroke_state_machine() {
     penStroke::StrokeState st = {};
     constexpr uint64_t ms = 1000000ull;
@@ -296,9 +390,9 @@ static void test_pen_hid_descriptor() {
         0x15,0x00,0x26,0xff,0x7f,0x75,0x10,0x95,0x01,0x81,0x02,
         0x09,0x31,0x46,0xd3,0x06,0x81,0x02,
         0x35,0x00,0x45,0x00,0x55,0x00,0x65,0x00,
-        0x05,0x0d,0x09,0x30,0x15,0x00,0x26,0xff,0x1f,0x75,0x10,0x95,0x01,0x81,0x02,
-        0x09,0x3d,0x09,0x3e,0x15,0xba,0x25,0x46,0x35,0xba,0x45,0x46,0x65,0x14,
-        0x75,0x08,0x95,0x02,0x81,0x02,
+        0x05,0x0d,0x09,0x30,0x15,0x00,0x26,0xff,0x0f,0x75,0x10,0x95,0x01,0x81,0x02,
+        0x09,0x3d,0x09,0x3e,0x16,0x01,0x80,0x26,0xff,0x7f,0x35,0xa6,0x45,0x5a,0x65,0x14,
+        0x75,0x10,0x95,0x02,0x81,0x02,
         0xc0,0xc0
     };
 
@@ -364,11 +458,12 @@ static void test_pen_hid_descriptor() {
                     }
                     if (usagePage == 0x0d && u == 0x30) {
                         sawPressure = true;
-                        assert(logMin == 0 && logMax == 8191 && unit == 0 && physMax == 0);
+                        assert(logMin == 0 && logMax == 4095 && unit == 0 && physMax == 0);
                     }
                     if (usagePage == 0x0d && u == 0x3d) {
                         sawTiltX = true;
-                        assert(logMin == -70 && logMax == 70 && physMin == -70 && physMax == 70 && unit == 0x14);
+                        assert(logMin == -32767 && logMax == 32767 && physMin == -90 && physMax == 90 && unit == 0x14);
+                        assert(reportSize == 16u && reportCount == 2u);
                     }
                     if (usagePage == 0x0d && u == 0x3e) sawTiltY = true;
                 }
@@ -379,11 +474,11 @@ static void test_pen_hid_descriptor() {
 
     assert(collectionDepth == 0);
     assert(reportId == 4u);
-    assert(totalInputBits == 72u); // 9 payload bytes + 1 Report ID byte = 10-byte report
+    assert(totalInputBits == 88u); // 11 payload bytes + 1 Report ID byte = 12-byte report
     assert(sawInRange && sawTip && sawBarrel && sawBarrel2);
     assert(sawX && sawY && sawPressure && sawTiltX && sawTiltY);
 
-    printf("[PASS] test_pen_hid_descriptor (report_id=%u, payload=%u bytes + 1 ID = 10 bytes)\n",
+    printf("[PASS] test_pen_hid_descriptor (report_id=%u, payload=%u bytes + 1 ID = 12 bytes)\n",
            reportId, totalInputBits / 8u);
 }
 
@@ -391,9 +486,11 @@ int main() {
     test_touch_pen_decode_and_tilt();
     test_palm_cooldown();
     test_pen_ble_pressure();
+    test_pen_ble_report2();
+    test_sheng_pen_hid_core();
     test_pen_stroke_state_machine();
     test_sheng_pen_power();
     test_pen_hid_descriptor();
-    printf("ALL STYLUS M80P HOST TESTS PASSED (6/6)\n");
+    printf("ALL STYLUS M80P HOST TESTS PASSED (8/8)\n");
     return 0;
 }
