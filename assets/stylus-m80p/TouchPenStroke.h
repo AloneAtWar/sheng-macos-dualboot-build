@@ -35,7 +35,29 @@ constexpr uint64_t pressureSlowGapNs = 120000000ull;        // 120 ms
 constexpr uint64_t pressureLeadNs = 8000000ull;             // 8 ms
 constexpr uint64_t pressureStartWaitNs = 16000000ull;       // 16 ms
 constexpr uint64_t liftConfirmNs = 16000000ull;             // 16 ms
+constexpr uint64_t preAnchorWindowNs = 120000000ull;        // 120 ms capacitive landing pre-anchor window
+constexpr uint64_t filterResetGapNs = 50000000ull;          // 50 ms gap resets One-Euro filter (zero fly-in)
 constexpr unsigned hoverMissLimit = 2u;
+
+static inline int clampCoord(int value, int low, int high) {
+    return value < low ? low : (value > high ? high : value);
+}
+
+static inline int64_t divQ16Round(int64_t num) {
+    return (num >= 0 ? (num + 32768LL) : (num - 32768LL)) / 65536LL;
+}
+
+// Pure-integer overflow-proof One-Euro alpha in Q16 (0..65536).
+// 2*pi ~= 6283/1000 (0.003% error); safe for fcMHz up to 250000 (250 Hz) and dtUs up to 50000.
+static inline uint64_t oneEuroAlphaQ16(uint64_t fcMHz, uint64_t dtUs) {
+    if (fcMHz == 0ull || dtUs == 0ull) return 65536ull;
+    if (fcMHz > 250000ull) fcMHz = 250000ull;
+    const uint64_t w = (6283ull * fcMHz) / 1000ull;         // mrad/s
+    const uint64_t x = (w * dtUs) / 1000ull;                // microradians
+    const uint64_t den = x + 1000000ull;
+    const uint64_t a = ((x << 16) + (den >> 1)) / den;
+    return a > 65536ull ? 65536ull : a;
+}
 
 static inline bool atRawPanelEdge(int rawX, int rawY) {
     return rawX <= rawEdgeZone || rawX >= rawLongMax - rawEdgeZone ||
@@ -167,9 +189,12 @@ struct Config {
     uint32_t tipDownThresh = 180u;      // BLE raw onset threshold (filters 1..164 hover noise)
     uint32_t tipUpThresh = 80u;         // BLE raw release hysteresis (clamped <= tipDownThresh)
     uint32_t bleStaleMs = 360u;         // Held-contact BLE stale window ms (covers 3x105ms BLE gaps)
-    uint32_t tapSlopRaw = 60u;          // Click-anchor deadzone in 0.1-px units (60 = 6px = 3.0pt; 0=off)
-    uint32_t tipStrengthMin = 0u;       // Optional 240 Hz capacitive contact floor (0=observe-only)
-    uint32_t liftStrengthDropPct = 0u;  // Optional 2-frame fast-lift % of peak strength (0=observe-only)
+    uint32_t tapSlopRaw = 90u;          // Click-anchor deadzone in 0.1-px units (90 = 9px = 4.5pt; 0=off)
+    uint32_t tipStrengthMin = 700u;     // 240 Hz capacitive contact floor (hover 200..585 vs glass 1032..1291)
+    uint32_t liftStrengthDropPct = 55u; // 2-frame (8.3ms) fast-lift % of peak contact strength (0=off)
+    uint32_t preAnchorStr = 850u;       // Capacitive glass-contact pre-anchor floor (0=off; bridges BLE lag)
+    uint32_t filtMinMHz = 2500u;        // Pure-integer One-Euro min cutoff in mHz (2.5 Hz; 0=off)
+    uint32_t filtBeta = 150u;           // Pure-integer One-Euro velocity slope (+1.5 Hz per 50 pt/s)
 
     uint32_t effectiveTipDown() const {
         return tipDownThresh > pressureMax ? pressureMax : tipDownThresh;
@@ -194,8 +219,12 @@ struct StrokeState {
     bool tipDown = false;
     bool edgeStarted = false;
     bool dragLatched = false;
+    bool filterValid = false;
+    bool preAnchorActive = false;
     unsigned hoverMisses = 0;
     uint64_t lastCoordNs = 0;
+    uint64_t lastFilterNs = 0;
+    uint64_t preAnchorNs = 0;
     uint64_t lastBleTsNs = 0;
     uint64_t lastPositiveBleNs = 0;
     uint64_t lastZeroBleNs = 0;
@@ -203,10 +232,84 @@ struct StrokeState {
     int lastX = 0, lastY = 0, lastTx = 0, lastTy = 0;
     int lastContactX = 0, lastContactY = 0, lastContactTx = 0, lastContactTy = 0;
     int anchorX = 0, anchorY = 0;
+    int preAnchorX = 0, preAnchorY = 0;
+    int preAnchorPeakStr = 0;
     int contactPeakStrength = 0;
     unsigned lowStrengthStreak = 0;
+    int64_t filtX_q8 = 0, filtY_q8 = 0;
+    int64_t dxFilt_q8 = 0, dyFilt_q8 = 0;
     PressureHistory history;
     BleCadence cadence;
+
+    void clearFilter() {
+        filterValid = false;
+        lastFilterNs = 0;
+        filtX_q8 = 0;
+        filtY_q8 = 0;
+        dxFilt_q8 = 0;
+        dyFilt_q8 = 0;
+    }
+
+    void clearPreAnchor() {
+        preAnchorActive = false;
+        preAnchorNs = 0;
+        preAnchorX = 0;
+        preAnchorY = 0;
+        preAnchorPeakStr = 0;
+    }
+
+    // Pure-integer Q8/Q16 One-Euro adaptive filter (-mgeneral-regs-only safe).
+    void filterCoord(uint64_t nowNs, int rawX, int rawY, const Config &cfg, int &outX, int &outY) {
+        const int cx = clampCoord(rawX, 0, rawLongMax);
+        const int cy = clampCoord(rawY, 0, rawShortMax);
+        const int64_t xq = static_cast<int64_t>(cx) << 8;
+        const int64_t yq = static_cast<int64_t>(cy) << 8;
+
+        const bool resetNeeded = !inRange || !filterValid || nowNs <= lastFilterNs ||
+                                 (nowNs - lastFilterNs) > filterResetGapNs;
+        if (resetNeeded || cfg.filtMinMHz == 0u) {
+            filtX_q8 = xq;
+            filtY_q8 = yq;
+            dxFilt_q8 = 0;
+            dyFilt_q8 = 0;
+            filterValid = true;
+            lastFilterNs = nowNs;
+            outX = cx;
+            outY = cy;
+            return;
+        }
+
+        uint64_t dtUs = (nowNs - lastFilterNs) / 1000ull;
+        if (dtUs < 1000ull) dtUs = 1000ull;
+        if (dtUs > 50000ull) dtUs = 50000ull;
+        lastFilterNs = nowNs;
+
+        const int64_t dx_q8 = ((xq - filtX_q8) * 1000000LL) / static_cast<int64_t>(dtUs);
+        const int64_t dy_q8 = ((yq - filtY_q8) * 1000000LL) / static_cast<int64_t>(dtUs);
+
+        // Derivative low-pass at dCutoff = 1.0 Hz (1000 mHz)
+        const uint64_t ad = oneEuroAlphaQ16(1000ull, dtUs);
+        dxFilt_q8 += divQ16Round((dx_q8 - dxFilt_q8) * static_cast<int64_t>(ad));
+        dyFilt_q8 += divQ16Round((dy_q8 - dyFilt_q8) * static_cast<int64_t>(ad));
+
+        // Octagonal speed estimate (within 4% of Euclidean, zero sqrt)
+        const uint64_t ax = static_cast<uint64_t>(dxFilt_q8 < 0 ? -dxFilt_q8 : dxFilt_q8) >> 8;
+        const uint64_t ay = static_cast<uint64_t>(dyFilt_q8 < 0 ? -dyFilt_q8 : dyFilt_q8) >> 8;
+        uint64_t speedRawPerSec = ax > ay ? (ax + (ay >> 1)) : (ay + (ax >> 1));
+        if (speedRawPerSec > 2000000ull) speedRawPerSec = 2000000ull;
+
+        const uint64_t beta = cfg.filtBeta > 10000u ? 10000ull : static_cast<uint64_t>(cfg.filtBeta);
+        const uint64_t minMHz = cfg.filtMinMHz > 50000u ? 50000ull : static_cast<uint64_t>(cfg.filtMinMHz);
+        uint64_t fcMHz = minMHz + (speedRawPerSec * beta) / 100ull;
+        if (fcMHz > 250000ull) fcMHz = 250000ull;
+
+        const uint64_t a = oneEuroAlphaQ16(fcMHz, dtUs);
+        filtX_q8 += divQ16Round((xq - filtX_q8) * static_cast<int64_t>(a));
+        filtY_q8 += divQ16Round((yq - filtY_q8) * static_cast<int64_t>(a));
+
+        outX = clampCoord(static_cast<int>((filtX_q8 + 128LL) >> 8), 0, rawLongMax);
+        outY = clampCoord(static_cast<int>((filtY_q8 + 128LL) >> 8), 0, rawShortMax);
+    }
 
     void stampLift(uint64_t nowNs) {
         if (nowNs > liftNs) liftNs = nowNs;
@@ -266,6 +369,9 @@ struct StrokeState {
     Output onFrame(uint64_t nowNs, int x, int y, int tx, int ty,
                    uint32_t blePressure, uint64_t bleTsNs, bool bleConnected,
                    int tipStrength = 0, const Config &cfg = Config{}) {
+        int fx = 0, fy = 0;
+        filterCoord(nowNs, x, y, cfg, fx, fy);
+
         recordBle(blePressure, bleTsNs, bleConnected, cfg);
         unsigned pressure = resolvePressure(nowNs, blePressure, bleTsNs, bleConnected, cfg);
         const uint32_t td = cfg.effectiveTipDown();
@@ -277,13 +383,48 @@ struct StrokeState {
             }
         }
 
-        // Optional 240 Hz capacitive floor at onset (0 = observe-only).
-        if (!tipDown && pressure > 0u && cfg.tipStrengthMin > 0u &&
-            tipStrength < static_cast<int>(cfg.tipStrengthMin)) {
-            pressure = 0u;
+        // Capacitive glass-contact pre-anchor (bridges 0..105 ms BLE arrival lag).
+        if (!tipDown) {
+            if (cfg.preAnchorStr == 0u ||
+                (preAnchorActive && (nowNs < preAnchorNs || nowNs - preAnchorNs > preAnchorWindowNs))) {
+                clearPreAnchor();
+            }
+            if (cfg.preAnchorStr > 0u && static_cast<int64_t>(tipStrength) >= static_cast<int64_t>(cfg.preAnchorStr)) {
+                if (!preAnchorActive) {
+                    preAnchorActive = true;
+                    preAnchorNs = nowNs;
+                    preAnchorX = fx;
+                    preAnchorY = fy;
+                    preAnchorPeakStr = tipStrength;
+                } else {
+                    if (tipStrength > preAnchorPeakStr) preAnchorPeakStr = tipStrength;
+                    const int64_t pdx = static_cast<int64_t>(fx) - static_cast<int64_t>(preAnchorX);
+                    const int64_t pdy = static_cast<int64_t>(fy) - static_cast<int64_t>(preAnchorY);
+                    const int64_t plim = static_cast<int64_t>(cfg.tapSlopRaw);
+                    if (plim > 0 && pdx * pdx + pdy * pdy >= plim * plim) {
+                        // Intentional fast swipe already moving before BLE arrives: slide anchor.
+                        preAnchorX = fx;
+                        preAnchorY = fy;
+                        preAnchorNs = nowNs;
+                    }
+                }
+            }
         }
 
-        // Track contact peak strength & optional 2-frame fast-lift on capacitive plunge.
+        // 240 Hz capacitive contact floor at onset (with pre-anchor memory for late-arriving BLE).
+        bool lateBleOnset = false;
+        if (!tipDown && pressure > 0u && cfg.tipStrengthMin > 0u) {
+            const int64_t strMin = static_cast<int64_t>(cfg.tipStrengthMin);
+            const bool curOk = static_cast<int64_t>(tipStrength) >= strMin;
+            const bool preOk = preAnchorActive && static_cast<int64_t>(preAnchorPeakStr) >= strMin;
+            if (!curOk && !preOk) {
+                pressure = 0u;
+            } else if (!curOk && preOk) {
+                lateBleOnset = true;
+            }
+        }
+
+        // Track contact peak strength & 2-frame fast-lift on capacitive plunge.
         if (tipDown && pressure > 0u) {
             if (tipStrength > contactPeakStrength) contactPeakStrength = tipStrength;
             if (cfg.liftStrengthDropPct > 0u && contactPeakStrength > 0) {
@@ -325,28 +466,37 @@ struct StrokeState {
             dragLatched = false;
             contactPeakStrength = 0;
             lowStrengthStreak = 0u;
+            clearPreAnchor();
             lastX = liftX;
             lastY = liftY;
             lastTx = lastContactTx;
             lastTy = lastContactTy;
         } else if (nextTipDown) {
             if (!tipDown) {
-                edgeStarted = atRawPanelEdge(x, y);
-                anchorX = x;
-                anchorY = y;
+                const int landX = preAnchorActive ? preAnchorX : fx;
+                const int landY = preAnchorActive ? preAnchorY : fy;
+                const int landPeak = preAnchorActive
+                    ? (tipStrength > preAnchorPeakStr ? tipStrength : preAnchorPeakStr)
+                    : (tipStrength > 0 ? tipStrength : 0);
+                edgeStarted = atRawPanelEdge(landX, landY);
+                anchorX = landX;
+                anchorY = landY;
                 dragLatched = (cfg.tapSlopRaw > 0u);
-                contactPeakStrength = tipStrength > 0 ? tipStrength : 0;
-                lowStrengthStreak = 0u;
+                contactPeakStrength = landPeak > 0 ? landPeak : 0;
+                // If nib is already lifting as late BLE arrived, arm streak=1 so the very
+                // next weak frame emits a crisp 0.0 pt lift instead of sticking down.
+                lowStrengthStreak = lateBleOnset ? 1u : 0u;
+                clearPreAnchor();
             } else if (dragLatched) {
-                const int64_t dx = static_cast<int64_t>(x) - static_cast<int64_t>(anchorX);
-                const int64_t dy = static_cast<int64_t>(y) - static_cast<int64_t>(anchorY);
+                const int64_t dx = static_cast<int64_t>(fx) - static_cast<int64_t>(anchorX);
+                const int64_t dy = static_cast<int64_t>(fy) - static_cast<int64_t>(anchorY);
                 const int64_t lim = static_cast<int64_t>(cfg.tapSlopRaw);
                 if (lim <= 0 || dx * dx + dy * dy >= lim * lim) {
                     dragLatched = false;
                 }
             }
-            const int emitX = dragLatched ? anchorX : x;
-            const int emitY = dragLatched ? anchorY : y;
+            const int emitX = dragLatched ? anchorX : fx;
+            const int emitY = dragLatched ? anchorY : fy;
             tipDown = true;
             lastContactX = emitX;
             lastContactY = emitY;
@@ -361,12 +511,23 @@ struct StrokeState {
             lastTx = tx;
             lastTy = ty;
         } else {
-            out.x = x;
-            out.y = y;
+            int emitX = fx;
+            int emitY = fy;
+            if (preAnchorActive && cfg.tapSlopRaw > 0u) {
+                const int64_t pdx = static_cast<int64_t>(fx) - static_cast<int64_t>(preAnchorX);
+                const int64_t pdy = static_cast<int64_t>(fy) - static_cast<int64_t>(preAnchorY);
+                const int64_t plim = static_cast<int64_t>(cfg.tapSlopRaw);
+                if (pdx * pdx + pdy * pdy < plim * plim) {
+                    emitX = preAnchorX;
+                    emitY = preAnchorY;
+                }
+            }
+            out.x = emitX;
+            out.y = emitY;
             out.tx = tx;
             out.ty = ty;
-            lastX = x;
-            lastY = y;
+            lastX = emitX;
+            lastY = emitY;
             lastTx = tx;
             lastTy = ty;
         }
@@ -401,13 +562,18 @@ struct StrokeState {
             dragLatched = false;
             contactPeakStrength = 0;
             lowStrengthStreak = 0u;
+            clearPreAnchor();
             lastX = liftX;
             lastY = liftY;
             lastTx = lastContactTx;
             lastTy = lastContactTy;
             if (countHoverMiss) ++hoverMisses;
             if (coordAge >= hoverPositionAgeNs || (countHoverMiss && hoverMisses >= hoverMissLimit)) {
-                return releaseRange(nowNs);
+                Output out = releaseRange(nowNs);
+                out.x = liftX;
+                out.y = liftY;
+                out.lifting = true;
+                return out;
             }
             Output out = {};
             out.action = Action::Emit;
@@ -468,6 +634,8 @@ struct StrokeState {
         contactPeakStrength = 0;
         lowStrengthStreak = 0u;
         hoverMisses = 0;
+        clearFilter();
+        clearPreAnchor();
         return out;
     }
 
@@ -486,6 +654,8 @@ struct StrokeState {
         anchorY = 0;
         contactPeakStrength = 0;
         lowStrengthStreak = 0u;
+        clearFilter();
+        clearPreAnchor();
         history.reset();
         cadence.reset();
     }

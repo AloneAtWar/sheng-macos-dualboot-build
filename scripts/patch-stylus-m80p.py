@@ -853,12 +853,12 @@ def patch_hid_probe(device: Path) -> None:
         "            &sheng_pen_hid_static_init && &sheng_pen_hid_allocate &&\n"
         "            PE_parse_boot_argn(\"touch-pen\", &penSvcMode, sizeof(penSvcMode)) &&\n"
         "            (penSvcMode >= 4u && penSvcMode <= 6u)) {\n"
-        "            unsigned penModel = 1u, penPmax = 8191u, penTiltScale = 2u, penPscale = 1u;\n"
+        "            unsigned penModel = 1u, penPmax = 0u, penTiltScale = 2u, penPscale = 1u;\n"
         "            PE_parse_boot_argn(\"touch-pen-model\", &penModel, sizeof(penModel));\n"
         "            PE_parse_boot_argn(\"touch-pen-pmax\", &penPmax, sizeof(penPmax));\n"
         "            PE_parse_boot_argn(\"touch-pen-tilt-scale\", &penTiltScale, sizeof(penTiltScale));\n"
         "            PE_parse_boot_argn(\"touch-pen-pscale\", &penPscale, sizeof(penPscale));\n"
-        "            if (penPmax < 256u || penPmax > 65535u) penPmax = 8191u;\n"
+        "            if (penPmax < 256u || penPmax > 65535u) penPmax = (penModel == 2u) ? 8191u : 4095u;\n"
         "            void *penHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);\n"
         "            if (penHandle) {\n"
         "                sheng_pen_hid_static_init();\n"
@@ -918,13 +918,17 @@ def patch_touch_probe(device: Path) -> None:
         "volatile uint32_t sheng_pen_tip_down = 180u;\n"
         "volatile uint32_t sheng_pen_tip_up = 80u;\n"
         "volatile uint32_t sheng_pen_ble_stale_ms = 360u;\n"
-        "volatile uint32_t sheng_pen_tap_slop = 60u;\n"
-        "volatile uint32_t sheng_pen_str_min = 0u;\n"
-        "volatile uint32_t sheng_pen_lift_drop = 0u;\n"
+        "volatile uint32_t sheng_pen_tap_slop = 90u;\n"
+        "volatile uint32_t sheng_pen_str_min = 700u;\n"
+        "volatile uint32_t sheng_pen_lift_drop = 55u;\n"
         "volatile uint32_t sheng_pen_pscale = 1u;\n"
         "volatile uint32_t sheng_pen_tilt_scale = 2u;\n"
-        "volatile uint32_t sheng_pen_pmax = 8191u;\n"
+        "volatile uint32_t sheng_pen_pmax = 4095u;\n"
         "volatile uint32_t sheng_pen_barrel_btns = 0u;\n"
+        "volatile uint32_t sheng_pen_hover_move = 0u;\n"
+        "volatile uint32_t sheng_pen_pre_anchor_str = 850u;\n"
+        "volatile uint32_t sheng_pen_filt_min_mhz = 2500u;\n"
+        "volatile uint32_t sheng_pen_filt_beta = 150u;\n"
         "}\n"
         "namespace {\n"
         "struct PenDiagState {\n"
@@ -1109,6 +1113,9 @@ def patch_touch_probe(device: Path) -> None:
         "            cfg.tapSlopRaw = __atomic_load_n(&sheng_pen_tap_slop, __ATOMIC_RELAXED);\n"
         "            cfg.tipStrengthMin = __atomic_load_n(&sheng_pen_str_min, __ATOMIC_RELAXED);\n"
         "            cfg.liftStrengthDropPct = __atomic_load_n(&sheng_pen_lift_drop, __ATOMIC_RELAXED);\n"
+        "            cfg.preAnchorStr = __atomic_load_n(&sheng_pen_pre_anchor_str, __ATOMIC_RELAXED);\n"
+        "            cfg.filtMinMHz = __atomic_load_n(&sheng_pen_filt_min_mhz, __ATOMIC_RELAXED);\n"
+        "            cfg.filtBeta = __atomic_load_n(&sheng_pen_filt_beta, __ATOMIC_RELAXED);\n"
         "            return cfg;\n"
         "        };\n"
         "        const auto releasePen = [&](uint64_t nowNs) {\n"
@@ -1414,7 +1421,11 @@ def patch_boot_diag(device: Path) -> None:
         "extern volatile uint32_t sheng_pen_pscale __attribute__((weak_import));\n"
         "extern volatile uint32_t sheng_pen_tilt_scale __attribute__((weak_import));\n"
         "extern volatile uint32_t sheng_pen_pmax __attribute__((weak_import));\n"
-        "extern volatile uint32_t sheng_pen_barrel_btns __attribute__((weak_import));\n",
+        "extern volatile uint32_t sheng_pen_barrel_btns __attribute__((weak_import));\n"
+        "extern volatile uint32_t sheng_pen_hover_move __attribute__((weak_import));\n"
+        "extern volatile uint32_t sheng_pen_pre_anchor_str __attribute__((weak_import));\n"
+        "extern volatile uint32_t sheng_pen_filt_min_mhz __attribute__((weak_import));\n"
+        "extern volatile uint32_t sheng_pen_filt_beta __attribute__((weak_import));\n",
         "BootDiagExport.c declare sheng_pen_diag_format & pen tuning globals",
     )
 
@@ -1486,8 +1497,16 @@ def patch_boot_diag(device: Path) -> None:
         "                  \"Stylus full-scale BLE pressure max (256..65535)\");\n"
         "UNIXNU_PEN_SYSCTL(unixnu_pen_barrel_btns, sheng_pen_barrel_btns, 0u, 1u,\n"
         "                  \"Stylus digitizer barrel button bits (0=off, 1=on)\");\n"
+        "UNIXNU_PEN_SYSCTL(unixnu_pen_hover_move, sheng_pen_hover_move, 0u, 1u,\n"
+        "                  \"Stylus mid-air hover cursor movement (0=off, 1=on)\");\n"
+        "UNIXNU_PEN_SYSCTL(unixnu_pen_pre_anchor_str, sheng_pen_pre_anchor_str, 0u, 10000u,\n"
+        "                  \"Stylus capacitive glass-contact pre-anchor floor (0=off, 0..10000)\");\n"
+        "UNIXNU_PEN_SYSCTL(unixnu_pen_filt_min_mhz, sheng_pen_filt_min_mhz, 0u, 50000u,\n"
+        "                  \"Stylus One-Euro filter min cutoff in mHz (0=off, 0..50000)\");\n"
+        "UNIXNU_PEN_SYSCTL(unixnu_pen_filt_beta, sheng_pen_filt_beta, 0u, 10000u,\n"
+        "                  \"Stylus One-Euro filter velocity slope beta (0..10000)\");\n"
         "#undef UNIXNU_PEN_SYSCTL\n",
-        "BootDiagExport.c register 10 runtime unixnu_pen_* tuning sysctls",
+        "BootDiagExport.c register 14 runtime unixnu_pen_* tuning sysctls",
     )
 
 

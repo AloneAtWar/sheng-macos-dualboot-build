@@ -151,6 +151,75 @@ static inline uint32_t sheng_pen_hid_event_mask(int in_range, int prev_in_range,
     return mask;
 }
 
+// Pure-C 4-phase dispatch planner for kern.unixnu_pen_hover_move (0 or 1).
+// hover_move=0 (default): suppresses mid-air cursor motion while maintaining clean BackBoard
+// proximity enter/touch-down on contact and touch-up/proximity-exit on lift.
+// hover_move=1: full One-Euro stabilized hover + contact dispatch.
+typedef struct {
+    uint8_t in_range;
+    uint8_t touch;
+} ShengPenHidStep;
+
+typedef struct {
+    uint8_t count;
+    ShengPenHidStep steps[2];
+} ShengPenHidPlan;
+
+static inline ShengPenHidPlan sheng_pen_hid_plan_dispatch(int hover_move,
+                                                          int in_range,
+                                                          int touch,
+                                                          int prev_in_range,
+                                                          int prev_touch)
+{
+    ShengPenHidPlan plan;
+    plan.count = 0u;
+    plan.steps[0].in_range = 0u;
+    plan.steps[0].touch = 0u;
+    plan.steps[1].in_range = 0u;
+    plan.steps[1].touch = 0u;
+
+    if (hover_move) {
+        if (!in_range && !prev_in_range) return plan;
+        plan.count = 1u;
+        plan.steps[0].in_range = in_range ? 1u : 0u;
+        plan.steps[0].touch = (in_range && touch) ? 1u : 0u;
+        return plan;
+    }
+
+    if (in_range && touch) {
+        if (!prev_in_range) {
+            plan.count = 2u;
+            plan.steps[0].in_range = 1u;
+            plan.steps[0].touch = 0u;
+            plan.steps[1].in_range = 1u;
+            plan.steps[1].touch = 1u;
+        } else {
+            plan.count = 1u;
+            plan.steps[0].in_range = 1u;
+            plan.steps[0].touch = 1u;
+        }
+        return plan;
+    }
+
+    if (prev_touch) {
+        plan.count = 2u;
+        plan.steps[0].in_range = 1u;
+        plan.steps[0].touch = 0u;
+        plan.steps[1].in_range = 0u;
+        plan.steps[1].touch = 0u;
+        return plan;
+    }
+
+    if (prev_in_range) {
+        plan.count = 1u;
+        plan.steps[0].in_range = 0u;
+        plan.steps[0].touch = 0u;
+        return plan;
+    }
+
+    return plan;
+}
+
 // Deterministic built-in display container/display UUID matching NativeLegacyDisplay
 // (IOMFBUUID), NativeHidInput::publishContainerID, and ShengAlsHidCore.h bit-for-bit
 // (sequential FNV-1a of little-endian unique-chip-id + "builtin-display-container", UUID v5).
