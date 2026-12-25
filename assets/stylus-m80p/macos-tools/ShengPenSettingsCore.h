@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Pure C/C++ button remapping, Focus Pen HID key correlation, AXRole/Bundle
-// smart scroll bypass classifier, and tap-vs-drag + inertia scroll engine for
-// ShengPenDock.app (Xiaomi Focus Pen 1st-Gen M80p on UniXNU-sheng macOS 27.3).
+// smart scroll bypass classifier, continuous scroll/momentum phase state
+// machine, sliding-window velocity estimator, post-scroll refractory filter,
+// proximity-leave recovery, and double-click tracker for ShengPenDock.app v2.1
+// (Xiaomi Focus Pen 1st-Gen M80p on UniXNU-sheng macOS 27.3).
 // Zero macOS framework dependencies; exhaustively host-tested under ASan/UBSan.
 #ifndef SHENG_PEN_SETTINGS_CORE_H
 #define SHENG_PEN_SETTINGS_CORE_H
@@ -38,15 +40,26 @@ extern "C" {
 #define SHENG_PEN_SENSITIVITY_DEFAULT       1.2
 
 #define SHENG_PEN_DRAG_THRESHOLD_MIN        3.0
-#define SHENG_PEN_DRAG_THRESHOLD_MAX        15.0
-#define SHENG_PEN_DRAG_THRESHOLD_DEFAULT    6.0
+#define SHENG_PEN_DRAG_THRESHOLD_MAX        24.0
+#define SHENG_PEN_DRAG_THRESHOLD_DEFAULT    10.0
 
 #define SHENG_PEN_INERTIA_DECAY_RATE        5.5     // 1/s exponential friction
-#define SHENG_PEN_INERTIA_MIN_START_VEL     80.0    // px/s minimum lift velocity to glide
+#define SHENG_PEN_INERTIA_MIN_START_VEL     260.0   // px/s minimum lift velocity to glide
 #define SHENG_PEN_INERTIA_STOP_VEL          15.0    // px/s velocity cutoff
-#define SHENG_PEN_INERTIA_MAX_VEL           4500.0  // px/s velocity clamp
+#define SHENG_PEN_INERTIA_MAX_VEL           2200.0  // px/s launch velocity cap
 #define SHENG_PEN_STALE_MOVE_PAUSE_MS       120ull  // pause before lift suppresses fling
-#define SHENG_PEN_SMOOTH_PAGE_IMPULSE_VEL   2200.0  // ~400 px smooth half-page glide
+#define SHENG_PEN_SMOOTH_PAGE_IMPULSE_VEL   2000.0  // smooth half-page glide impulse
+
+// Sliding-window velocity estimator & post-scroll refractory constants
+#define SHENG_PEN_VEL_HISTORY_CAP           12u
+#define SHENG_PEN_VEL_WINDOW_MS             36ull
+#define SHENG_PEN_VEL_MIN_SPAN_MS           16ull
+#define SHENG_PEN_REFRACTORY_WINDOW_MS      140ull
+#define SHENG_PEN_REFRACTORY_MIN_THRESH_PX  16.0
+
+// Synthetic click double-click tracker constants
+#define SHENG_PEN_DBLCLICK_WINDOW_MS        450ull
+#define SHENG_PEN_DBLCLICK_MAX_DIST_PX      6.0
 
 #define SHENG_PEN_BYPASS_BUNDLES_CAP        1024u
 
@@ -105,6 +118,22 @@ typedef enum {
     SHENG_SCROLL_STATE_INERTIA   = 3
 } ShengPenScrollState;
 
+// Exact macOS CGScrollPhase / CGMomentumScrollPhase integer values
+typedef enum {
+    SHENG_SCROLL_PHASE_NONE      = 0,
+    SHENG_SCROLL_PHASE_BEGAN     = 1,
+    SHENG_SCROLL_PHASE_CHANGED   = 2,
+    SHENG_SCROLL_PHASE_ENDED     = 4,
+    SHENG_SCROLL_PHASE_CANCELLED = 8
+} ShengPenScrollPhase;
+
+typedef enum {
+    SHENG_MOMENTUM_NONE     = 0,
+    SHENG_MOMENTUM_BEGIN    = 1,
+    SHENG_MOMENTUM_CONTINUE = 2,
+    SHENG_MOMENTUM_END      = 3
+} ShengPenMomentumPhase;
+
 typedef struct {
     ShengPenScrollMode   scrollMode;
     uint8_t              naturalScroll;
@@ -128,31 +157,54 @@ typedef struct {
 } ShengPenKeyCorrelator;
 
 typedef struct {
-    ShengPenScrollState state;
-    uint8_t             holdHoverMode;
-    double              downX;
-    double              downY;
-    double              lastX;
-    double              lastY;
-    uint64_t            lastMoveMs;
-    uint64_t            lastInertiaMs;
-    double              velX;
-    double              velY;
-    double              accumX;
-    double              accumY;
+    uint64_t tsMs;
+    double   dx;
+    double   dy;
+} ShengPenScrollSample;
+
+typedef struct {
+    ShengPenScrollState  state;
+    uint8_t              holdHoverMode;
+    uint8_t              scrollPhaseOpen;
+    uint8_t              momentumPhaseOpen;
+    double               downX;
+    double               downY;
+    double               lastX;
+    double               lastY;
+    double               activeDragThresholdPx;
+    uint64_t             scrollStartMs;
+    uint64_t             lastMoveMs;
+    uint64_t             lastScrollEndMs;
+    uint64_t             lastInertiaMs;
+    double               velX;
+    double               velY;
+    double               accumX;
+    double               accumY;
+    ShengPenScrollSample velHist[SHENG_PEN_VEL_HISTORY_CAP];
+    uint32_t             velHistHead;
+    uint32_t             velHistCount;
 } ShengPenScrollEngine;
 
 typedef struct {
-    uint8_t consumeEvent;
-    uint8_t emitClick;
-    double  clickX;
-    double  clickY;
-    uint8_t emitScroll;
-    int32_t scrollDx;
-    int32_t scrollDy;
-    uint8_t startInertiaTimer;
-    uint8_t stopInertiaTimer;
+    uint8_t               consumeEvent;
+    uint8_t               emitClick;
+    double                clickX;
+    double                clickY;
+    uint8_t               emitScroll;
+    int32_t               scrollDx;
+    int32_t               scrollDy;
+    ShengPenScrollPhase   scrollPhase;
+    ShengPenMomentumPhase momentumPhase;
+    uint8_t               startInertiaTimer;
+    uint8_t               stopInertiaTimer;
 } ShengPenScrollOutput;
+
+typedef struct {
+    uint64_t lastClickMs;
+    double   lastClickX;
+    double   lastClickY;
+    int32_t  clickCount;
+} ShengPenClickTracker;
 
 // ============================================================================
 // Configuration Helpers
@@ -480,8 +532,124 @@ static inline ShengPenDragDecision sheng_pen_should_intercept_drag(
 }
 
 // ============================================================================
-// Pure Tap-vs-Drag & Smooth Inertia Scroll State Machine
+// Synthetic Double-Click Tracker (450 ms, <= 6 pt)
 // ============================================================================
+
+static inline void sheng_pen_click_tracker_init(ShengPenClickTracker *ct) {
+    if (!ct) return;
+    memset(ct, 0, sizeof(*ct));
+}
+
+static inline int32_t sheng_pen_click_tracker_next(ShengPenClickTracker *ct,
+                                                   double x,
+                                                   double y,
+                                                   uint64_t now_ms) {
+    if (!ct) return 1;
+    const double dist = hypot(x - ct->lastClickX, y - ct->lastClickY);
+    if (ct->lastClickMs > 0ull &&
+        now_ms >= ct->lastClickMs &&
+        (now_ms - ct->lastClickMs) <= SHENG_PEN_DBLCLICK_WINDOW_MS &&
+        dist <= SHENG_PEN_DBLCLICK_MAX_DIST_PX) {
+        ct->clickCount = (ct->clickCount < 3) ? (ct->clickCount + 1) : 1;
+    } else {
+        ct->clickCount = 1;
+    }
+    ct->lastClickMs = now_ms;
+    ct->lastClickX = x;
+    ct->lastClickY = y;
+    return ct->clickCount;
+}
+
+// ============================================================================
+// Pure Tap-vs-Drag, Continuous Scroll Phases & Sliding-Window Inertia Engine
+// ============================================================================
+
+static inline void sheng_pen_scroll_vel_reset(ShengPenScrollEngine *eng) {
+    if (!eng) return;
+    eng->velHistHead = 0u;
+    eng->velHistCount = 0u;
+    eng->velX = 0.0;
+    eng->velY = 0.0;
+}
+
+static inline void sheng_pen_scroll_vel_push(ShengPenScrollEngine *eng,
+                                             uint64_t ts_ms,
+                                             double dx,
+                                             double dy) {
+    if (!eng) return;
+    eng->velHist[eng->velHistHead].tsMs = ts_ms;
+    eng->velHist[eng->velHistHead].dx = dx;
+    eng->velHist[eng->velHistHead].dy = dy;
+    eng->velHistHead = (eng->velHistHead + 1u) % SHENG_PEN_VEL_HISTORY_CAP;
+    if (eng->velHistCount < SHENG_PEN_VEL_HISTORY_CAP) {
+        eng->velHistCount++;
+    }
+}
+
+// Compute smooth net displacement / elapsed window velocity over the last
+// SHENG_PEN_VEL_WINDOW_MS (~36 ms) with minimum denominator SHENG_PEN_VEL_MIN_SPAN_MS
+// (16 ms) so 2 ms / 6 ms paired BackBoard LDrag frames never spike launch velocity.
+static inline void sheng_pen_scroll_compute_launch_velocity(const ShengPenScrollEngine *eng,
+                                                            uint64_t now_ms,
+                                                            double *out_vx,
+                                                            double *out_vy) {
+    double vx = 0.0;
+    double vy = 0.0;
+    if (!eng || eng->velHistCount == 0u ||
+        (now_ms >= eng->lastMoveMs &&
+         (now_ms - eng->lastMoveMs) > SHENG_PEN_STALE_MOVE_PAUSE_MS)) {
+        if (out_vx) *out_vx = 0.0;
+        if (out_vy) *out_vy = 0.0;
+        return;
+    }
+
+    const uint32_t newest_idx =
+        (eng->velHistHead + SHENG_PEN_VEL_HISTORY_CAP - 1u) % SHENG_PEN_VEL_HISTORY_CAP;
+    const uint64_t newest_ts = eng->velHist[newest_idx].tsMs;
+
+    double sum_dx = 0.0;
+    double sum_dy = 0.0;
+    uint64_t span_start_ts = eng->scrollStartMs;
+
+    for (uint32_t k = 0u; k < eng->velHistCount; ++k) {
+        const uint32_t idx =
+            (eng->velHistHead + SHENG_PEN_VEL_HISTORY_CAP - 1u - k) % SHENG_PEN_VEL_HISTORY_CAP;
+        const ShengPenScrollSample *s = &eng->velHist[idx];
+        if (s->tsMs > newest_ts) continue;
+        if ((newest_ts - s->tsMs) > SHENG_PEN_VEL_WINDOW_MS) {
+            span_start_ts = s->tsMs;
+            break;
+        }
+        sum_dx += s->dx;
+        sum_dy += s->dy;
+        if (k + 1u == eng->velHistCount && eng->velHistCount == SHENG_PEN_VEL_HISTORY_CAP) {
+            // Buffer full: fall back to oldest sample's timestamp if scrollStartMs is older
+            if (s->tsMs > span_start_ts && s->tsMs < newest_ts) {
+                span_start_ts = s->tsMs;
+            }
+        }
+    }
+
+    uint64_t span_ms = (newest_ts > span_start_ts) ? (newest_ts - span_start_ts) : 0ull;
+    if (span_ms < SHENG_PEN_VEL_MIN_SPAN_MS) {
+        span_ms = SHENG_PEN_VEL_MIN_SPAN_MS;
+    }
+    const double span_sec = sheng_pen_clamp_d((double)span_ms / 1000.0,
+                                              (double)SHENG_PEN_VEL_MIN_SPAN_MS / 1000.0,
+                                              0.120);
+    vx = sum_dx / span_sec;
+    vy = sum_dy / span_sec;
+
+    const double speed = hypot(vx, vy);
+    if (speed > SHENG_PEN_INERTIA_MAX_VEL && speed > 0.0) {
+        const double scale = SHENG_PEN_INERTIA_MAX_VEL / speed;
+        vx *= scale;
+        vy *= scale;
+    }
+
+    if (out_vx) *out_vx = vx;
+    if (out_vy) *out_vy = vy;
+}
 
 static inline void sheng_pen_scroll_engine_init(ShengPenScrollEngine *eng) {
     if (!eng) return;
@@ -500,12 +668,100 @@ static inline void sheng_pen_scroll_cancel_inertia(ShengPenScrollEngine *eng,
         eng->accumX = 0.0;
         eng->accumY = 0.0;
         res.stopInertiaTimer = 1u;
+        if (eng->momentumPhaseOpen) {
+            eng->momentumPhaseOpen = 0u;
+            res.emitScroll = 1u;
+            res.scrollDx = 0;
+            res.scrollDy = 0;
+            res.scrollPhase = SHENG_SCROLL_PHASE_NONE;
+            res.momentumPhase = SHENG_MOMENTUM_END;
+        }
     }
     if (out) *out = res;
 }
 
-static inline void sheng_pen_scroll_extract_pixels(ShengPenScrollEngine *eng,
-                                                   ShengPenScrollOutput *out) {
+// Cancel active PENDING/SCROLLING states when the stylus leaves proximity
+// (kCGTabletProximityEventEnterProximity == 0) WITHOUT killing natural inertia
+// coasting and WITHOUT firing a phantom synthetic click.
+static inline void sheng_pen_scroll_on_proximity_leave(ShengPenScrollEngine *eng,
+                                                       uint64_t now_ms,
+                                                       ShengPenScrollOutput *out) {
+    ShengPenScrollOutput res;
+    memset(&res, 0, sizeof(res));
+    if (!eng) {
+        if (out) *out = res;
+        return;
+    }
+
+    if (eng->state == SHENG_SCROLL_STATE_PENDING) {
+        eng->state = SHENG_SCROLL_STATE_IDLE;
+        eng->holdHoverMode = 0u;
+        eng->accumX = 0.0;
+        eng->accumY = 0.0;
+        sheng_pen_scroll_vel_reset(eng);
+    } else if (eng->state == SHENG_SCROLL_STATE_SCROLLING) {
+        eng->state = SHENG_SCROLL_STATE_IDLE;
+        eng->holdHoverMode = 0u;
+        eng->lastScrollEndMs = now_ms;
+        eng->accumX = 0.0;
+        eng->accumY = 0.0;
+        sheng_pen_scroll_vel_reset(eng);
+        if (eng->scrollPhaseOpen) {
+            eng->scrollPhaseOpen = 0u;
+            res.emitScroll = 1u;
+            res.scrollDx = 0;
+            res.scrollDy = 0;
+            res.scrollPhase = SHENG_SCROLL_PHASE_CANCELLED;
+            res.momentumPhase = SHENG_MOMENTUM_NONE;
+        }
+    }
+    // SHENG_SCROLL_STATE_INERTIA is intentionally preserved so a flick-and-lift
+    // far away from the tablet coasts smoothly to a natural stop.
+
+    if (out) *out = res;
+}
+
+// Full reset on tap timeout / engine stop / mode change: cleanly closes any open
+// scroll phase (CANCELLED) or open momentum phase (MOMENTUM_END).
+static inline void sheng_pen_scroll_on_cancel_all(ShengPenScrollEngine *eng,
+                                                  ShengPenScrollOutput *out) {
+    ShengPenScrollOutput res;
+    memset(&res, 0, sizeof(res));
+    if (!eng) {
+        if (out) *out = res;
+        return;
+    }
+
+    if (eng->state == SHENG_SCROLL_STATE_INERTIA) {
+        res.stopInertiaTimer = 1u;
+    }
+    if (eng->scrollPhaseOpen) {
+        eng->scrollPhaseOpen = 0u;
+        res.emitScroll = 1u;
+        res.scrollDx = 0;
+        res.scrollDy = 0;
+        res.scrollPhase = SHENG_SCROLL_PHASE_CANCELLED;
+        res.momentumPhase = SHENG_MOMENTUM_NONE;
+    } else if (eng->momentumPhaseOpen) {
+        eng->momentumPhaseOpen = 0u;
+        res.emitScroll = 1u;
+        res.scrollDx = 0;
+        res.scrollDy = 0;
+        res.scrollPhase = SHENG_SCROLL_PHASE_NONE;
+        res.momentumPhase = SHENG_MOMENTUM_END;
+    }
+
+    eng->state = SHENG_SCROLL_STATE_IDLE;
+    eng->holdHoverMode = 0u;
+    eng->accumX = 0.0;
+    eng->accumY = 0.0;
+    sheng_pen_scroll_vel_reset(eng);
+
+    if (out) *out = res;
+}
+
+static inline void sheng_pen_scroll_extract_drag_pixels(ShengPenScrollEngine *eng,
+                                                        ShengPenScrollOutput *out) {
     int32_t ix = (int32_t)trunc(eng->accumX);
     int32_t iy = (int32_t)trunc(eng->accumY);
     eng->accumX -= (double)ix;
@@ -514,7 +770,25 @@ static inline void sheng_pen_scroll_extract_pixels(ShengPenScrollEngine *eng,
         out->emitScroll = 1u;
         out->scrollDx = ix;
         out->scrollDy = iy;
+        if (!eng->scrollPhaseOpen) {
+            eng->scrollPhaseOpen = 1u;
+            out->scrollPhase = SHENG_SCROLL_PHASE_BEGAN;
+        } else {
+            out->scrollPhase = SHENG_SCROLL_PHASE_CHANGED;
+        }
+        out->momentumPhase = SHENG_MOMENTUM_NONE;
     }
+}
+
+static inline void sheng_pen_scroll_extract_pixels_raw(ShengPenScrollEngine *eng,
+                                                       int32_t *out_ix,
+                                                       int32_t *out_iy) {
+    int32_t ix = (int32_t)trunc(eng->accumX);
+    int32_t iy = (int32_t)trunc(eng->accumY);
+    eng->accumX -= (double)ix;
+    eng->accumY -= (double)iy;
+    if (out_ix) *out_ix = ix;
+    if (out_iy) *out_iy = iy;
 }
 
 static inline void sheng_pen_scroll_on_down(ShengPenScrollEngine *eng,
@@ -533,12 +807,38 @@ static inline void sheng_pen_scroll_on_down(ShengPenScrollEngine *eng,
 
     if (eng->state == SHENG_SCROLL_STATE_INERTIA) {
         res.stopInertiaTimer = 1u;
+        if (eng->momentumPhaseOpen) {
+            eng->momentumPhaseOpen = 0u;
+            res.emitScroll = 1u;
+            res.scrollDx = 0;
+            res.scrollDy = 0;
+            res.scrollPhase = SHENG_SCROLL_PHASE_NONE;
+            res.momentumPhase = SHENG_MOMENTUM_END;
+        }
+    } else if (eng->scrollPhaseOpen) {
+        eng->scrollPhaseOpen = 0u;
+        res.emitScroll = 1u;
+        res.scrollDx = 0;
+        res.scrollDy = 0;
+        res.scrollPhase = SHENG_SCROLL_PHASE_CANCELLED;
+        res.momentumPhase = SHENG_MOMENTUM_NONE;
     }
-    eng->velX = 0.0;
-    eng->velY = 0.0;
+
+    sheng_pen_scroll_vel_reset(eng);
     eng->accumX = 0.0;
     eng->accumY = 0.0;
     eng->holdHoverMode = 0u;
+
+    double eff_thresh = sheng_pen_clamp_d(
+        cfg->dragThresholdPx, SHENG_PEN_DRAG_THRESHOLD_MIN, SHENG_PEN_DRAG_THRESHOLD_MAX);
+    if (decision == SHENG_DRAG_SMART_SCROLL &&
+        eng->lastScrollEndMs > 0ull &&
+        now_ms >= eng->lastScrollEndMs &&
+        (now_ms - eng->lastScrollEndMs) <= SHENG_PEN_REFRACTORY_WINDOW_MS &&
+        eff_thresh < SHENG_PEN_REFRACTORY_MIN_THRESH_PX) {
+        eff_thresh = SHENG_PEN_REFRACTORY_MIN_THRESH_PX;
+    }
+    eng->activeDragThresholdPx = eff_thresh;
 
     if (decision == SHENG_DRAG_PASSTHROUGH) {
         eng->state = SHENG_SCROLL_STATE_IDLE;
@@ -549,6 +849,7 @@ static inline void sheng_pen_scroll_on_down(ShengPenScrollEngine *eng,
         eng->downY = y;
         eng->lastX = x;
         eng->lastY = y;
+        eng->scrollStartMs = now_ms;
         eng->lastMoveMs = now_ms;
         res.consumeEvent = 1u;
     } else {
@@ -557,6 +858,7 @@ static inline void sheng_pen_scroll_on_down(ShengPenScrollEngine *eng,
         eng->downY = y;
         eng->lastX = x;
         eng->lastY = y;
+        eng->scrollStartMs = now_ms;
         eng->lastMoveMs = now_ms;
         res.consumeEvent = 1u;
     }
@@ -568,24 +870,33 @@ static inline void sheng_pen_scroll_enter_inertia_or_idle(ShengPenScrollEngine *
                                                           const ShengPenUserConfig *cfg,
                                                           uint64_t now_ms,
                                                           ShengPenScrollOutput *res) {
-    if (now_ms >= eng->lastMoveMs &&
-        (now_ms - eng->lastMoveMs) > SHENG_PEN_STALE_MOVE_PAUSE_MS) {
-        eng->velX = 0.0;
-        eng->velY = 0.0;
+    eng->lastScrollEndMs = now_ms;
+    eng->holdHoverMode = 0u;
+
+    if (eng->scrollPhaseOpen) {
+        eng->scrollPhaseOpen = 0u;
+        res->emitScroll = 1u;
+        res->scrollDx = 0;
+        res->scrollDy = 0;
+        res->scrollPhase = SHENG_SCROLL_PHASE_ENDED;
+        res->momentumPhase = SHENG_MOMENTUM_NONE;
     }
-    const double speed = sqrt(eng->velX * eng->velX + eng->velY * eng->velY);
+
+    double vx = 0.0, vy = 0.0;
+    sheng_pen_scroll_compute_launch_velocity(eng, now_ms, &vx, &vy);
+    const double speed = hypot(vx, vy);
     if (cfg->inertiaEnabled && speed >= SHENG_PEN_INERTIA_MIN_START_VEL) {
         eng->state = SHENG_SCROLL_STATE_INERTIA;
+        eng->velX = vx;
+        eng->velY = vy;
         eng->lastInertiaMs = now_ms;
-        eng->holdHoverMode = 0u;
+        eng->momentumPhaseOpen = 0u;
         res->startInertiaTimer = 1u;
     } else {
         eng->state = SHENG_SCROLL_STATE_IDLE;
-        eng->velX = 0.0;
-        eng->velY = 0.0;
         eng->accumX = 0.0;
         eng->accumY = 0.0;
-        eng->holdHoverMode = 0u;
+        sheng_pen_scroll_vel_reset(eng);
     }
 }
 
@@ -619,11 +930,11 @@ static inline void sheng_pen_scroll_on_move(ShengPenScrollEngine *eng,
             eng->downY = y;
             eng->lastX = x;
             eng->lastY = y;
+            eng->scrollStartMs = now_ms;
             eng->lastMoveMs = now_ms;
-            eng->velX = 0.0;
-            eng->velY = 0.0;
             eng->accumX = 0.0;
             eng->accumY = 0.0;
+            sheng_pen_scroll_vel_reset(eng);
         }
         if (out) *out = res;
         return;
@@ -632,15 +943,25 @@ static inline void sheng_pen_scroll_on_move(ShengPenScrollEngine *eng,
     if (eng->state == SHENG_SCROLL_STATE_INERTIA) {
         if (!is_dragged && hold_scroll_key_down) {
             res.stopInertiaTimer = 1u;
+            if (eng->momentumPhaseOpen) {
+                eng->momentumPhaseOpen = 0u;
+                res.emitScroll = 1u;
+                res.scrollDx = 0;
+                res.scrollDy = 0;
+                res.scrollPhase = SHENG_SCROLL_PHASE_NONE;
+                res.momentumPhase = SHENG_MOMENTUM_END;
+            }
             eng->state = SHENG_SCROLL_STATE_SCROLLING;
             eng->holdHoverMode = 1u;
+            eng->downX = x;
+            eng->downY = y;
             eng->lastX = x;
             eng->lastY = y;
+            eng->scrollStartMs = now_ms;
             eng->lastMoveMs = now_ms;
-            eng->velX = 0.0;
-            eng->velY = 0.0;
             eng->accumX = 0.0;
             eng->accumY = 0.0;
+            sheng_pen_scroll_vel_reset(eng);
         }
         if (out) *out = res;
         return;
@@ -650,37 +971,37 @@ static inline void sheng_pen_scroll_on_move(ShengPenScrollEngine *eng,
         if (!is_dragged && !eng->holdHoverMode) {
             // Missed LeftMouseUp: left button is no longer down -> self-heal cleanly to IDLE.
             eng->state = SHENG_SCROLL_STATE_IDLE;
-            eng->velX = 0.0;
-            eng->velY = 0.0;
             eng->accumX = 0.0;
             eng->accumY = 0.0;
+            sheng_pen_scroll_vel_reset(eng);
             if (out) *out = res;
             return;
         }
         res.consumeEvent = is_dragged ? 1u : 0u;
         const double total_dx = x - eng->downX;
         const double total_dy = y - eng->downY;
-        const double dist = sqrt(total_dx * total_dx + total_dy * total_dy);
-        const double thresh = sheng_pen_clamp_d(
-            cfg->dragThresholdPx, SHENG_PEN_DRAG_THRESHOLD_MIN, SHENG_PEN_DRAG_THRESHOLD_MAX);
+        const double dist = hypot(total_dx, total_dy);
+        const double thresh = (eng->activeDragThresholdPx >= SHENG_PEN_DRAG_THRESHOLD_MIN)
+            ? eng->activeDragThresholdPx
+            : sheng_pen_clamp_d(cfg->dragThresholdPx,
+                                SHENG_PEN_DRAG_THRESHOLD_MIN,
+                                SHENG_PEN_DRAG_THRESHOLD_MAX);
         if (dist < thresh) {
             if (out) *out = res;
             return;
         }
-        // Crossed threshold -> enter active scrolling and emit initial displacement.
+        // Crossed threshold -> enter active scrolling and emit initial BEGAN displacement.
         eng->state = SHENG_SCROLL_STATE_SCROLLING;
-        const double dt_ms = (now_ms > eng->lastMoveMs) ? (double)(now_ms - eng->lastMoveMs) : 8.0;
-        const double dt_sec = sheng_pen_clamp_d(dt_ms / 1000.0, 0.002, 0.1);
         const double sdx = total_dx * sens * sign;
         const double sdy = total_dy * sens * sign;
         eng->accumX += sdx;
         eng->accumY += sdy;
-        eng->velX = sheng_pen_clamp_d(sdx / dt_sec, -SHENG_PEN_INERTIA_MAX_VEL, SHENG_PEN_INERTIA_MAX_VEL);
-        eng->velY = sheng_pen_clamp_d(sdy / dt_sec, -SHENG_PEN_INERTIA_MAX_VEL, SHENG_PEN_INERTIA_MAX_VEL);
+        sheng_pen_scroll_vel_reset(eng);
+        sheng_pen_scroll_vel_push(eng, now_ms, sdx, sdy);
         eng->lastX = x;
         eng->lastY = y;
         eng->lastMoveMs = now_ms;
-        sheng_pen_scroll_extract_pixels(eng, &res);
+        sheng_pen_scroll_extract_drag_pixels(eng, &res);
         if (out) *out = res;
         return;
     }
@@ -688,12 +1009,20 @@ static inline void sheng_pen_scroll_on_move(ShengPenScrollEngine *eng,
     // SHENG_SCROLL_STATE_SCROLLING
     if (!is_dragged && !eng->holdHoverMode) {
         // Missed LeftMouseUp or interleaved plain MouseMoved -> self-heal cleanly to IDLE
-        // without emitting any scroll deltas on mouse/trackpad hover.
+        // and close any open scroll phase with CANCELLED (0,0) without scrolling on hover.
         eng->state = SHENG_SCROLL_STATE_IDLE;
-        eng->velX = 0.0;
-        eng->velY = 0.0;
+        eng->lastScrollEndMs = now_ms;
         eng->accumX = 0.0;
         eng->accumY = 0.0;
+        sheng_pen_scroll_vel_reset(eng);
+        if (eng->scrollPhaseOpen) {
+            eng->scrollPhaseOpen = 0u;
+            res.emitScroll = 1u;
+            res.scrollDx = 0;
+            res.scrollDy = 0;
+            res.scrollPhase = SHENG_SCROLL_PHASE_CANCELLED;
+            res.momentumPhase = SHENG_MOMENTUM_NONE;
+        }
         if (out) *out = res;
         return;
     }
@@ -706,23 +1035,17 @@ static inline void sheng_pen_scroll_on_move(ShengPenScrollEngine *eng,
     res.consumeEvent = is_dragged ? 1u : 0u;
     const double dx = x - eng->lastX;
     const double dy = y - eng->lastY;
-    const double dt_ms = (now_ms > eng->lastMoveMs) ? (double)(now_ms - eng->lastMoveMs) : 8.0;
-    const double dt_sec = sheng_pen_clamp_d(dt_ms / 1000.0, 0.002, 0.1);
     const double sdx = dx * sens * sign;
     const double sdy = dy * sens * sign;
 
     eng->accumX += sdx;
     eng->accumY += sdy;
-
-    const double inst_vx = sheng_pen_clamp_d(sdx / dt_sec, -SHENG_PEN_INERTIA_MAX_VEL, SHENG_PEN_INERTIA_MAX_VEL);
-    const double inst_vy = sheng_pen_clamp_d(sdy / dt_sec, -SHENG_PEN_INERTIA_MAX_VEL, SHENG_PEN_INERTIA_MAX_VEL);
-    eng->velX = 0.45 * inst_vx + 0.55 * eng->velX;
-    eng->velY = 0.45 * inst_vy + 0.55 * eng->velY;
+    sheng_pen_scroll_vel_push(eng, now_ms, sdx, sdy);
 
     eng->lastX = x;
     eng->lastY = y;
     eng->lastMoveMs = now_ms;
-    sheng_pen_scroll_extract_pixels(eng, &res);
+    sheng_pen_scroll_extract_drag_pixels(eng, &res);
     if (out) *out = res;
 }
 
@@ -738,16 +1061,15 @@ static inline void sheng_pen_scroll_on_up(ShengPenScrollEngine *eng,
     }
 
     if (eng->state == SHENG_SCROLL_STATE_PENDING) {
-        // Released before dragThresholdPx -> synthesize crisp click at original point!
+        // Released before activeDragThresholdPx -> synthesize crisp click at original point!
         res.consumeEvent = 1u;
         res.emitClick = 1u;
         res.clickX = eng->downX;
         res.clickY = eng->downY;
         eng->state = SHENG_SCROLL_STATE_IDLE;
-        eng->velX = 0.0;
-        eng->velY = 0.0;
         eng->accumX = 0.0;
         eng->accumY = 0.0;
+        sheng_pen_scroll_vel_reset(eng);
     } else if (eng->state == SHENG_SCROLL_STATE_SCROLLING) {
         res.consumeEvent = eng->holdHoverMode ? 0u : 1u;
         sheng_pen_scroll_enter_inertia_or_idle(eng, cfg, now_ms, &res);
@@ -785,20 +1107,39 @@ static inline void sheng_pen_scroll_on_inertia_tick(ShengPenScrollEngine *eng,
 
     eng->accumX += eng->velX * dt_sec;
     eng->accumY += eng->velY * dt_sec;
-    sheng_pen_scroll_extract_pixels(eng, &res);
+    int32_t ix = 0, iy = 0;
+    sheng_pen_scroll_extract_pixels_raw(eng, &ix, &iy);
 
     const double decay = exp(-SHENG_PEN_INERTIA_DECAY_RATE * dt_sec);
     eng->velX *= decay;
     eng->velY *= decay;
 
-    const double speed = sqrt(eng->velX * eng->velX + eng->velY * eng->velY);
+    const double speed = hypot(eng->velX, eng->velY);
     if (speed < SHENG_PEN_INERTIA_STOP_VEL) {
         eng->state = SHENG_SCROLL_STATE_IDLE;
-        eng->velX = 0.0;
-        eng->velY = 0.0;
         eng->accumX = 0.0;
         eng->accumY = 0.0;
+        sheng_pen_scroll_vel_reset(eng);
         res.stopInertiaTimer = 1u;
+        if (eng->momentumPhaseOpen) {
+            eng->momentumPhaseOpen = 0u;
+            res.emitScroll = 1u;
+            res.scrollDx = 0;
+            res.scrollDy = 0;
+            res.scrollPhase = SHENG_SCROLL_PHASE_NONE;
+            res.momentumPhase = SHENG_MOMENTUM_END;
+        }
+    } else if (ix != 0 || iy != 0) {
+        res.emitScroll = 1u;
+        res.scrollDx = ix;
+        res.scrollDy = iy;
+        res.scrollPhase = SHENG_SCROLL_PHASE_NONE;
+        if (!eng->momentumPhaseOpen) {
+            eng->momentumPhaseOpen = 1u;
+            res.momentumPhase = SHENG_MOMENTUM_BEGIN;
+        } else {
+            res.momentumPhase = SHENG_MOMENTUM_CONTINUE;
+        }
     }
 
     if (out) *out = res;
@@ -816,10 +1157,20 @@ static inline void sheng_pen_scroll_trigger_smooth_page(ShengPenScrollEngine *en
         return;
     }
 
+    if (eng->scrollPhaseOpen) {
+        eng->scrollPhaseOpen = 0u;
+        res.emitScroll = 1u;
+        res.scrollDx = 0;
+        res.scrollDy = 0;
+        res.scrollPhase = SHENG_SCROLL_PHASE_CANCELLED;
+        res.momentumPhase = SHENG_MOMENTUM_NONE;
+    }
+
     const double sens = sheng_pen_clamp_d(
         cfg->scrollSensitivity, SHENG_PEN_SENSITIVITY_MIN, SHENG_PEN_SENSITIVITY_MAX);
     // Negative wheel1 scrolls viewport down (content moves up); positive scrolls up.
     const double dir = page_down ? -1.0 : 1.0;
+    const uint8_t already_in_momentum = (eng->state == SHENG_SCROLL_STATE_INERTIA && eng->momentumPhaseOpen) ? 1u : 0u;
     eng->state = SHENG_SCROLL_STATE_INERTIA;
     eng->holdHoverMode = 0u;
     eng->velX = 0.0;
@@ -830,6 +1181,7 @@ static inline void sheng_pen_scroll_trigger_smooth_page(ShengPenScrollEngine *en
     eng->accumX = 0.0;
     eng->accumY = 0.0;
     eng->lastInertiaMs = now_ms;
+    eng->momentumPhaseOpen = already_in_momentum;
     res.startInertiaTimer = 1u;
     if (out) *out = res;
 }

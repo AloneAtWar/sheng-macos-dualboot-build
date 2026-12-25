@@ -76,6 +76,15 @@ static void test_kernel_diag_parser() {
     assert(d.present == 1u && d.cmdRc == -110 && d.pMax == 4095u && d.mode == 5u);
     assert(d.bleSeen == 0u && d.bleAttached == 0u && d.bleDtMs == 0u);
 
+    // Phase 1.8 forward-compatibility: appended str= and r5hex= tokens must not break parsing
+    const char *p18 =
+        "[pen] mode=4 init=0 m=1 cmd=0 svc=1 ev=999 f1d=1200 dec=990 rng=1 tip=1 "
+        "xy=1000,2000 tilt=10,-5 palm=4 ble=1/1 r5=88 len=15 raw=1024 "
+        "r2=12 r2len=2 key=0x4b p=1024 pmax=8191 dt=16ms str=2 r5hex=0500040000\n";
+    assert(sheng_pen_dock_parse_kernel_diag(p18, &d) == 1);
+    assert(d.present == 1u && d.mode == 4u && d.r5Count == 88u && d.r2Count == 12u);
+    assert(d.lastKey == 0x4bu && d.pMax == 8191u && d.bleDtMs == 16u);
+
     // Missing [pen] line
     assert(sheng_pen_dock_parse_kernel_diag("[touch] st=4\n", &d) == 0);
     assert(d.present == 0u);
@@ -414,6 +423,7 @@ static void test_settings_config_presets_and_sanitize() {
     // Default mode has zero overhead: no event tap required!
     assert(cfg.scrollMode == SHENG_SCROLL_OFF);
     assert(cfg.naturalScroll == 1u && cfg.inertiaEnabled == 1u);
+    assert(cfg.dragThresholdPx == 10.0);
     assert(cfg.lowerKeyAction == SHENG_BTN_NATIVE);
     assert(cfg.upperKeyAction == SHENG_BTN_NATIVE);
     assert(cfg.focusKeyAction == SHENG_BTN_NATIVE);
@@ -422,9 +432,10 @@ static void test_settings_config_presets_and_sanitize() {
     assert(sheng_pen_bundle_in_csv(cfg.bypassBundles, "com.apple.freeform") == 1);
     assert(sheng_pen_bundle_in_csv(cfg.bypassBundles, "com.apple.Safari") == 0);
 
-    // Tablet browse preset
+    // Tablet browse preset (10 pt drag threshold)
     sheng_pen_config_apply_preset(&cfg, SHENG_PRESET_TABLET_BROWSE);
     assert(cfg.scrollMode == SHENG_SCROLL_SMART_GLOBAL);
+    assert(cfg.dragThresholdPx == 10.0);
     assert(cfg.lowerKeyAction == SHENG_BTN_RIGHT_CLICK);
     assert(cfg.upperKeyAction == SHENG_BTN_BROWSER_BACK);
     assert(cfg.focusKeyAction == SHENG_BTN_SCREENSHOT);
@@ -433,14 +444,16 @@ static void test_settings_config_presets_and_sanitize() {
     // Creative preset
     sheng_pen_config_apply_preset(&cfg, SHENG_PRESET_CREATIVE);
     assert(cfg.scrollMode == SHENG_SCROLL_HOLD_BUTTON);
+    assert(cfg.dragThresholdPx == 10.0);
     assert(cfg.lowerKeyAction == SHENG_BTN_HOLD_SCROLL);
     assert(cfg.upperKeyAction == SHENG_BTN_UNDO);
     assert(cfg.focusKeyAction == SHENG_BTN_REDO);
     assert(sheng_pen_config_has_hold_scroll_button(&cfg) == 1);
     assert(sheng_pen_config_needs_event_tap(&cfg) == 1);
 
-    // Default preset restores zero-overhead native state
+    // Default preset restores zero-overhead native state & 10 pt threshold
     sheng_pen_config_apply_preset(&cfg, SHENG_PRESET_DEFAULT);
+    assert(cfg.dragThresholdPx == 10.0);
     assert(sheng_pen_config_needs_event_tap(&cfg) == 0);
 
     // Sanitization of out-of-range raw integers & NaN/out-of-bounds float values
@@ -712,18 +725,240 @@ static void test_settings_scroll_inertia_hover_and_smooth_page() {
     assert(eng.state == SHENG_SCROLL_STATE_IDLE);
     assert(out.consumeEvent == 0u && out.emitClick == 0u && out.emitScroll == 0u && out.startInertiaTimer == 0u);
 
-    // 5b. Recovery from SCROLLING (holdHoverMode==0) -> never scrolls on mouse/trackpad hover
+    // 5b. Recovery from SCROLLING (holdHoverMode==0) -> closes open scroll phase with CANCELLED (0,0)
+    //     and never emits scroll deltas on mouse/trackpad hover
     sheng_pen_scroll_on_down(&eng, &cfg, 300.0, 300.0, 10000ull, SHENG_DRAG_SMART_SCROLL, &out);
     sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 280.0, 10016ull, 1, 0, &out);
-    assert(eng.state == SHENG_SCROLL_STATE_SCROLLING && eng.holdHoverMode == 0u && out.emitScroll == 1u);
+    assert(eng.state == SHENG_SCROLL_STATE_SCROLLING && eng.holdHoverMode == 0u);
+    assert(out.emitScroll == 1u && out.scrollPhase == SHENG_SCROLL_PHASE_BEGAN);
     sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 240.0, 10032ull, 0, 0, &out); // missed LeftMouseUp -> MouseMoved
-    assert(eng.state == SHENG_SCROLL_STATE_IDLE);
-    assert(out.consumeEvent == 0u && out.emitScroll == 0u && out.startInertiaTimer == 0u);
+    assert(eng.state == SHENG_SCROLL_STATE_IDLE && eng.scrollPhaseOpen == 0u);
+    assert(out.consumeEvent == 0u && out.emitScroll == 1u && out.scrollDx == 0 && out.scrollDy == 0);
+    assert(out.scrollPhase == SHENG_SCROLL_PHASE_CANCELLED && out.momentumPhase == SHENG_MOMENTUM_NONE);
+    assert(out.startInertiaTimer == 0u);
     // Subsequent plain mouse moves remain IDLE with zero scroll
     sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 200.0, 10048ull, 0, 0, &out);
     assert(eng.state == SHENG_SCROLL_STATE_IDLE && out.consumeEvent == 0u && out.emitScroll == 0u);
 
     printf("[PASS] test_settings_scroll_inertia_hover_and_smooth_page\n");
+}
+
+static void test_v21_scroll_and_momentum_phase_balance() {
+    ShengPenUserConfig cfg;
+    sheng_pen_config_init_default(&cfg);
+    cfg.scrollMode = SHENG_SCROLL_SMART_GLOBAL;
+    cfg.naturalScroll = 1u;
+    cfg.inertiaEnabled = 1u;
+    cfg.scrollSensitivity = 1.0;
+    cfg.dragThresholdPx = 10.0;
+
+    ShengPenScrollEngine eng;
+    sheng_pen_scroll_engine_init(&eng);
+    ShengPenScrollOutput out;
+
+    // 1. Full gesture: BEGAN -> CHANGED -> ENDED -> MOMENTUM_BEGIN -> CONTINUE -> END
+    sheng_pen_scroll_on_down(&eng, &cfg, 200.0, 500.0, 1000ull, SHENG_DRAG_SMART_SCROLL, &out);
+    assert(out.emitScroll == 0u);
+
+    // Move 12pt (> 10pt threshold) -> BEGAN
+    sheng_pen_scroll_on_move(&eng, &cfg, 200.0, 488.0, 1010ull, 1, 0, &out);
+    assert(out.emitScroll == 1u && out.scrollDy == -12);
+    assert(out.scrollPhase == SHENG_SCROLL_PHASE_BEGAN && out.momentumPhase == SHENG_MOMENTUM_NONE);
+    assert(eng.scrollPhaseOpen == 1u);
+
+    // Move another 15pt -> CHANGED
+    sheng_pen_scroll_on_move(&eng, &cfg, 200.0, 473.0, 1020ull, 1, 0, &out);
+    assert(out.emitScroll == 1u && out.scrollDy == -15);
+    assert(out.scrollPhase == SHENG_SCROLL_PHASE_CHANGED && out.momentumPhase == SHENG_MOMENTUM_NONE);
+
+    // Lift -> ENDED (0,0) + startInertiaTimer (vel = -27 / 0.020 = -1350 px/s >= 260)
+    sheng_pen_scroll_on_up(&eng, &cfg, 1024ull, &out);
+    assert(out.emitScroll == 1u && out.scrollDx == 0 && out.scrollDy == 0);
+    assert(out.scrollPhase == SHENG_SCROLL_PHASE_ENDED && out.momentumPhase == SHENG_MOMENTUM_NONE);
+    assert(eng.scrollPhaseOpen == 0u);
+    assert(out.startInertiaTimer == 1u && eng.state == SHENG_SCROLL_STATE_INERTIA);
+
+    // First inertia tick -> MOMENTUM_BEGIN
+    uint64_t t = 1032ull;
+    sheng_pen_scroll_on_inertia_tick(&eng, t, &out);
+    assert(out.emitScroll == 1u && out.scrollDy < 0);
+    assert(out.scrollPhase == SHENG_SCROLL_PHASE_NONE && out.momentumPhase == SHENG_MOMENTUM_BEGIN);
+    assert(eng.momentumPhaseOpen == 1u);
+
+    // Second inertia tick -> MOMENTUM_CONTINUE
+    t += 8ull;
+    sheng_pen_scroll_on_inertia_tick(&eng, t, &out);
+    assert(out.emitScroll == 1u && out.scrollDy < 0);
+    assert(out.scrollPhase == SHENG_SCROLL_PHASE_NONE && out.momentumPhase == SHENG_MOMENTUM_CONTINUE);
+
+    // Coast to natural stop -> MOMENTUM_END (0,0)
+    int gotEnd = 0;
+    for (int i = 0; i < 600 && eng.state == SHENG_SCROLL_STATE_INERTIA; ++i) {
+        t += 8ull;
+        sheng_pen_scroll_on_inertia_tick(&eng, t, &out);
+        if (out.momentumPhase == SHENG_MOMENTUM_END) {
+            assert(out.emitScroll == 1u && out.scrollDx == 0 && out.scrollDy == 0);
+            assert(out.scrollPhase == SHENG_SCROLL_PHASE_NONE && out.stopInertiaTimer == 1u);
+            gotEnd = 1;
+        }
+    }
+    assert(gotEnd == 1 && eng.state == SHENG_SCROLL_STATE_IDLE && eng.momentumPhaseOpen == 0u);
+
+    // 2. Momentum cancelled mid-glide by new touch -> MUST emit MOMENTUM_END (0,0)
+    sheng_pen_scroll_trigger_smooth_page(&eng, &cfg, 1, 5000ull, &out);
+    sheng_pen_scroll_on_inertia_tick(&eng, 5008ull, &out);
+    assert(out.momentumPhase == SHENG_MOMENTUM_BEGIN);
+    sheng_pen_scroll_on_down(&eng, &cfg, 200.0, 200.0, 5020ull, SHENG_DRAG_SMART_SCROLL, &out);
+    assert(out.stopInertiaTimer == 1u && out.emitScroll == 1u);
+    assert(out.scrollDx == 0 && out.scrollDy == 0);
+    assert(out.scrollPhase == SHENG_SCROLL_PHASE_NONE && out.momentumPhase == SHENG_MOMENTUM_END);
+    assert(eng.momentumPhaseOpen == 0u);
+
+    // Cancel all during active drag -> MUST emit CANCELLED (0,0)
+    sheng_pen_scroll_on_move(&eng, &cfg, 200.0, 180.0, 5030ull, 1, 0, &out);
+    assert(out.scrollPhase == SHENG_SCROLL_PHASE_BEGAN && eng.scrollPhaseOpen == 1u);
+    sheng_pen_scroll_on_cancel_all(&eng, &out);
+    assert(out.emitScroll == 1u && out.scrollDx == 0 && out.scrollDy == 0);
+    assert(out.scrollPhase == SHENG_SCROLL_PHASE_CANCELLED && eng.scrollPhaseOpen == 0u);
+    assert(eng.state == SHENG_SCROLL_STATE_IDLE);
+
+    printf("[PASS] test_v21_scroll_and_momentum_phase_balance\n");
+}
+
+static void test_v21_sliding_window_velocity_no_paired_spike() {
+    ShengPenUserConfig cfg;
+    sheng_pen_config_init_default(&cfg);
+    cfg.scrollMode = SHENG_SCROLL_SMART_GLOBAL;
+    cfg.naturalScroll = 1u;
+    cfg.inertiaEnabled = 1u;
+    cfg.scrollSensitivity = 1.0;
+    cfg.dragThresholdPx = 10.0;
+
+    ShengPenScrollEngine eng;
+    sheng_pen_scroll_engine_init(&eng);
+    ShengPenScrollOutput out;
+
+    // Simulate real Phase 1.7 BackBoard paired 2ms / 6ms LDrag bursts moving at a steady
+    // 1000 px/s (4px per 4ms average, delivered as 0px at +6ms, 8px at +2ms -> single-sample
+    // dy/dt would have spiked to 4000 px/s!).
+    sheng_pen_scroll_on_down(&eng, &cfg, 300.0, 500.0, 1000ull, SHENG_DRAG_SMART_SCROLL, &out);
+    // Cross 10pt threshold at t=1010
+    sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 488.0, 1010ull, 1, 0, &out);
+    // Paired 6ms / 2ms bursts: net -32px over 32ms = -1000 px/s
+    sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 488.0, 1016ull, 1, 0, &out); // +6ms, 0px
+    sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 480.0, 1018ull, 1, 0, &out); // +2ms, -8px (4000 px/s instant!)
+    sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 480.0, 1024ull, 1, 0, &out); // +6ms, 0px
+    sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 472.0, 1026ull, 1, 0, &out); // +2ms, -8px
+    sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 472.0, 1032ull, 1, 0, &out); // +6ms, 0px
+    sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 464.0, 1034ull, 1, 0, &out); // +2ms, -8px
+    sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 464.0, 1040ull, 1, 0, &out); // +6ms, 0px
+    sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 456.0, 1042ull, 1, 0, &out); // +2ms, -8px (instant 4000 px/s!)
+
+    sheng_pen_scroll_on_up(&eng, &cfg, 1044ull, &out);
+    assert(out.startInertiaTimer == 1u && eng.state == SHENG_SCROLL_STATE_INERTIA);
+    // True speed is ~1000-1100 px/s; MUST NOT spike to 3000-4000 px/s!
+    assert(eng.velY < -800.0 && eng.velY > -1500.0);
+
+    // Slow wobble (~150 px/s < 260 px/s min threshold) MUST NOT launch inertia!
+    sheng_pen_scroll_engine_init(&eng);
+    sheng_pen_scroll_on_down(&eng, &cfg, 300.0, 500.0, 2000ull, SHENG_DRAG_SMART_SCROLL, &out);
+    sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 488.0, 2080ull, 1, 0, &out);
+    sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 485.0, 2100ull, 1, 0, &out); // -3px / 20ms = 150 px/s
+    sheng_pen_scroll_on_up(&eng, &cfg, 2104ull, &out);
+    assert(out.startInertiaTimer == 0u && eng.state == SHENG_SCROLL_STATE_IDLE);
+
+    // Extreme flick MUST be capped cleanly at SHENG_PEN_INERTIA_MAX_VEL (2200 px/s)
+    sheng_pen_scroll_engine_init(&eng);
+    sheng_pen_scroll_on_down(&eng, &cfg, 300.0, 800.0, 3000ull, SHENG_DRAG_SMART_SCROLL, &out);
+    sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 600.0, 3020ull, 1, 0, &out); // -200px / 20ms = 10000 px/s
+    sheng_pen_scroll_on_up(&eng, &cfg, 3022ull, &out);
+    assert(out.startInertiaTimer == 1u && fabs(eng.velY) <= SHENG_PEN_INERTIA_MAX_VEL + 0.001);
+
+    printf("[PASS] test_v21_sliding_window_velocity_no_paired_spike\n");
+}
+
+static void test_v21_post_scroll_refractory_and_proximity_leave() {
+    ShengPenUserConfig cfg;
+    sheng_pen_config_init_default(&cfg);
+    cfg.scrollMode = SHENG_SCROLL_SMART_GLOBAL;
+    cfg.naturalScroll = 1u;
+    cfg.inertiaEnabled = 1u;
+    cfg.scrollSensitivity = 1.0;
+    cfg.dragThresholdPx = 10.0;
+
+    ShengPenScrollEngine eng;
+    sheng_pen_scroll_engine_init(&eng);
+    ShengPenScrollOutput out;
+
+    // 1. Finish a normal scroll at t=5000ms (sets lastScrollEndMs = 5000)
+    sheng_pen_scroll_on_down(&eng, &cfg, 200.0, 500.0, 4950ull, SHENG_DRAG_SMART_SCROLL, &out);
+    sheng_pen_scroll_on_move(&eng, &cfg, 200.0, 480.0, 4980ull, 1, 0, &out);
+    sheng_pen_scroll_on_up(&eng, &cfg, 5000ull, &out);
+    assert(eng.lastScrollEndMs == 5000ull);
+
+    // 2. 100ms later (within 140ms refractory window): stray 12pt phantom pulse MUST NOT scroll!
+    sheng_pen_scroll_on_down(&eng, &cfg, 200.0, 480.0, 5100ull, SHENG_DRAG_SMART_SCROLL, &out);
+    assert(eng.state == SHENG_SCROLL_STATE_PENDING);
+    assert(eng.activeDragThresholdPx == SHENG_PEN_REFRACTORY_MIN_THRESH_PX); // 16.0 pt
+    sheng_pen_scroll_on_move(&eng, &cfg, 200.0, 468.0, 5120ull, 1, 0, &out); // 12pt < 16pt
+    assert(eng.state == SHENG_SCROLL_STATE_PENDING && out.emitScroll == 0u);
+    // Intentional tap still passes through as click on up
+    sheng_pen_scroll_on_up(&eng, &cfg, 5130ull, &out);
+    assert(out.emitClick == 1u && out.emitScroll == 0u && eng.state == SHENG_SCROLL_STATE_IDLE);
+
+    // 3. Deliberate fast swipe (>= 16pt) within refractory window STILL scrolls!
+    sheng_pen_scroll_on_down(&eng, &cfg, 200.0, 480.0, 5135ull, SHENG_DRAG_SMART_SCROLL, &out);
+    sheng_pen_scroll_on_move(&eng, &cfg, 200.0, 460.0, 5150ull, 1, 0, &out); // 20pt >= 16pt
+    assert(eng.state == SHENG_SCROLL_STATE_SCROLLING && out.scrollPhase == SHENG_SCROLL_PHASE_BEGAN);
+    sheng_pen_scroll_on_up(&eng, &cfg, 5160ull, &out);
+    assert(out.scrollPhase == SHENG_SCROLL_PHASE_ENDED);
+
+    // 4. After > 140ms, threshold returns to normal 10pt
+    sheng_pen_scroll_on_down(&eng, &cfg, 200.0, 480.0, 5350ull, SHENG_DRAG_SMART_SCROLL, &out);
+    assert(eng.activeDragThresholdPx == 10.0);
+    sheng_pen_scroll_on_move(&eng, &cfg, 200.0, 468.0, 5365ull, 1, 0, &out); // 12pt >= 10pt
+    assert(eng.state == SHENG_SCROLL_STATE_SCROLLING && out.scrollPhase == SHENG_SCROLL_PHASE_BEGAN);
+
+    // 5. Proximity leave during SCROLLING cancels with CANCELLED (0,0) and NO synthetic click!
+    sheng_pen_scroll_on_proximity_leave(&eng, 5380ull, &out);
+    assert(eng.state == SHENG_SCROLL_STATE_IDLE && eng.scrollPhaseOpen == 0u);
+    assert(out.emitClick == 0u && out.emitScroll == 1u && out.scrollDx == 0 && out.scrollDy == 0);
+    assert(out.scrollPhase == SHENG_SCROLL_PHASE_CANCELLED);
+
+    // 6. Proximity leave during PENDING resets to IDLE with NO click and NO scroll!
+    sheng_pen_scroll_on_down(&eng, &cfg, 200.0, 480.0, 6000ull, SHENG_DRAG_SMART_SCROLL, &out);
+    assert(eng.state == SHENG_SCROLL_STATE_PENDING);
+    sheng_pen_scroll_on_proximity_leave(&eng, 6020ull, &out);
+    assert(eng.state == SHENG_SCROLL_STATE_IDLE && out.emitClick == 0u && out.emitScroll == 0u);
+
+    // 7. Proximity leave during INERTIA MUST NOT kill natural coasting!
+    sheng_pen_scroll_trigger_smooth_page(&eng, &cfg, 1, 7000ull, &out);
+    assert(eng.state == SHENG_SCROLL_STATE_INERTIA);
+    sheng_pen_scroll_on_proximity_leave(&eng, 7020ull, &out);
+    assert(eng.state == SHENG_SCROLL_STATE_INERTIA && out.stopInertiaTimer == 0u && out.emitScroll == 0u);
+
+    printf("[PASS] test_v21_post_scroll_refractory_and_proximity_leave\n");
+}
+
+static void test_v21_double_click_tracker() {
+    ShengPenClickTracker ct;
+    sheng_pen_click_tracker_init(&ct);
+
+    // Click 1 -> 1
+    assert(sheng_pen_click_tracker_next(&ct, 100.0, 200.0, 1000ull) == 1);
+    // Click 2 within 450ms & <= 6pt -> 2
+    assert(sheng_pen_click_tracker_next(&ct, 103.0, 204.0, 1300ull) == 2); // dist=5.0 <= 6.0, dt=300 <= 450
+    // Click 3 within 450ms & <= 6pt -> 3
+    assert(sheng_pen_click_tracker_next(&ct, 103.0, 204.0, 1500ull) == 3);
+    // Click 4 wraps cleanly back to 1
+    assert(sheng_pen_click_tracker_next(&ct, 103.0, 204.0, 1700ull) == 1);
+
+    // Beyond 450ms -> resets to 1
+    assert(sheng_pen_click_tracker_next(&ct, 103.0, 204.0, 2151ull) == 1); // dt=451 > 450
+    // Beyond 6pt -> resets to 1
+    assert(sheng_pen_click_tracker_next(&ct, 110.0, 204.0, 2250ull) == 1); // dist=7.0 > 6.0
+
+    printf("[PASS] test_v21_double_click_tracker\n");
 }
 
 int main() {
@@ -738,6 +973,10 @@ int main() {
     test_settings_drag_bypass_classifier();
     test_settings_scroll_tap_vs_drag_and_direction();
     test_settings_scroll_inertia_hover_and_smooth_page();
-    printf("ALL SHENG PEN DOCK + SETTINGS CORE TESTS PASSED (11/11)\n");
+    test_v21_scroll_and_momentum_phase_balance();
+    test_v21_sliding_window_velocity_no_paired_spike();
+    test_v21_post_scroll_refractory_and_proximity_leave();
+    test_v21_double_click_tracker();
+    printf("ALL SHENG PEN DOCK + SETTINGS CORE TESTS PASSED (15/15)\n");
     return 0;
 }

@@ -19,6 +19,7 @@
 #import <IOKit/ps/IOPSKeys.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <UserNotifications/UserNotifications.h>
+#import <dlfcn.h>
 #import <errno.h>
 #import <fcntl.h>
 #import <math.h>
@@ -219,18 +220,15 @@ static void populateDockTelemetry(ShengPenDockSnapshot *snap) {
     IOObjectRelease(iter);
 }
 
-static int32_t readBlePowerSourceBatteryPercent(const char *productName) {
-    CFTypeRef blob = IOPSCopyPowerSourcesInfo();
+typedef CFTypeRef (*ShengIOPSCopyPowerSourcesByTypeFn)(int type);
+static const int kShengIOPSSourceAll            = 0;
+static const int kShengIOPSSourceForAccessories = 4;
+
+static int32_t readBatteryFromPowerSourcesBlob(CFTypeRef blob, NSString *targetProd) {
     if (!blob) return -1;
     CFArrayRef list = IOPSCopyPowerSourcesList(blob);
-    if (!list) {
-        CFRelease(blob);
-        return -1;
-    }
+    if (!list) return -1;
 
-    NSString *targetProd = (productName && productName[0])
-        ? [NSString stringWithUTF8String:productName]
-        : nil;
     int32_t result = -1;
     CFIndex count = CFArrayGetCount(list);
     for (CFIndex i = 0; i < count; ++i) {
@@ -280,8 +278,43 @@ static int32_t readBlePowerSourceBatteryPercent(const char *productName) {
     }
 
     CFRelease(list);
-    CFRelease(blob);
     return result;
+}
+
+static int32_t readBlePowerSourceBatteryPercent(const char *productName) {
+    NSString *targetProd = (productName && productName[0])
+        ? [NSString stringWithUTF8String:productName]
+        : nil;
+
+    // Resolve IOKit's IOPSCopyPowerSourcesByType dynamically (same source as
+    // `pmset -g accps`) without importing private SDK headers: query accessory
+    // power sources (4) first, then all power sources (0), then public fallback.
+    static ShengIOPSCopyPowerSourcesByTypeFn sCopyByType = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sCopyByType = (ShengIOPSCopyPowerSourcesByTypeFn)dlsym(RTLD_DEFAULT, "IOPSCopyPowerSourcesByType");
+    });
+
+    if (sCopyByType) {
+        CFTypeRef accBlob = sCopyByType(kShengIOPSSourceForAccessories);
+        if (accBlob) {
+            int32_t pct = readBatteryFromPowerSourcesBlob(accBlob, targetProd);
+            CFRelease(accBlob);
+            if (pct >= 0) return pct;
+        }
+        CFTypeRef allBlob = sCopyByType(kShengIOPSSourceAll);
+        if (allBlob) {
+            int32_t pct = readBatteryFromPowerSourcesBlob(allBlob, targetProd);
+            CFRelease(allBlob);
+            if (pct >= 0) return pct;
+        }
+    }
+
+    CFTypeRef pubBlob = IOPSCopyPowerSourcesInfo();
+    if (!pubBlob) return -1;
+    int32_t pct = readBatteryFromPowerSourcesBlob(pubBlob, targetProd);
+    CFRelease(pubBlob);
+    return pct;
 }
 
 static void populateBleHidTelemetry(ShengPenDockSnapshot *snap) {
@@ -1072,6 +1105,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 @implementation ShengPenEventEngine {
     ShengPenScrollEngine  _scrollEngine;
     ShengPenKeyCorrelator _correlator;
+    ShengPenClickTracker  _clickTracker;
     os_unfair_lock        _correlatorLock;
     CFMachPortRef         _eventTap;
     CFRunLoopSourceRef    _tapSource;
@@ -1084,9 +1118,12 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     uint32_t              _lastKernelR2Count;
     BOOL                  _hasKernelR2Baseline;
     uint64_t              _lastPenKeyDownMs;
-    uint64_t              _lastSyntheticClickMs;
-    CGPoint               _lastSyntheticClickPt;
-    int64_t               _syntheticClickCount;
+    BOOL                  _pendingSyntheticUp;
+    CGPoint               _pendingSyntheticUpPt;
+    int64_t               _pendingSyntheticUpClickCount;
+    uint64_t              _pendingSyntheticUpGen;
+    BOOL                  _consumedHoldRightDown;
+    BOOL                  _consumedHoldOtherDown;
 }
 
 - (instancetype)initWithConfig:(const ShengPenUserConfig *)cfg {
@@ -1102,6 +1139,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         }
         sheng_pen_scroll_engine_init(&_scrollEngine);
         sheng_pen_key_correlator_init(&_correlator);
+        sheng_pen_click_tracker_init(&_clickTracker);
         _hidQueue = dispatch_queue_create("com.unixnu.sheng-pen-dock.hid",
                                           dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
                                                                                   QOS_CLASS_USER_INTERACTIVE, 0));
@@ -1136,7 +1174,11 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     BOOL modeChanged = (clean.scrollMode != _config.scrollMode);
     _config = clean;
     if (modeChanged) {
+        ShengPenScrollOutput cancelOut;
+        sheng_pen_scroll_on_cancel_all(&_scrollEngine, &cancelOut);
+        [self applyScrollOutput:&cancelOut];
         [self stopInertiaTimer];
+        [self flushPendingSyntheticLeftUp];
         sheng_pen_scroll_engine_init(&_scrollEngine);
     }
     [self syncRunningState];
@@ -1225,11 +1267,21 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 
     [self startHidManagerIfPossible];
 
+    _consumedHoldRightDown = NO;
+    _consumedHoldOtherDown = NO;
+
     CGEventMask mask =
         CGEventMaskBit(kCGEventLeftMouseDown) |
         CGEventMaskBit(kCGEventLeftMouseDragged) |
         CGEventMaskBit(kCGEventLeftMouseUp) |
+        CGEventMaskBit(kCGEventRightMouseDown) |
+        CGEventMaskBit(kCGEventRightMouseDragged) |
+        CGEventMaskBit(kCGEventRightMouseUp) |
+        CGEventMaskBit(kCGEventOtherMouseDown) |
+        CGEventMaskBit(kCGEventOtherMouseDragged) |
+        CGEventMaskBit(kCGEventOtherMouseUp) |
         CGEventMaskBit(kCGEventMouseMoved) |
+        CGEventMaskBit(kCGEventTabletProximity) |
         CGEventMaskBit(kCGEventKeyDown) |
         CGEventMaskBit(kCGEventKeyUp) |
         CGEventMaskBit(kCGEventScrollWheel);
@@ -1259,7 +1311,11 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 }
 
 - (void)stop {
+    ShengPenScrollOutput cancelOut;
+    sheng_pen_scroll_on_cancel_all(&_scrollEngine, &cancelOut);
+    [self applyScrollOutput:&cancelOut];
     [self stopInertiaTimer];
+    [self flushPendingSyntheticLeftUp];
     if (_eventTap) {
         CGEventTapEnable(_eventTap, false);
     }
@@ -1280,7 +1336,10 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     os_unfair_lock_unlock(&_correlatorLock);
     atomic_store(&_hidEverDelivered, false);
     _lastPenKeyDownMs = 0ull;
+    _consumedHoldRightDown = NO;
+    _consumedHoldOtherDown = NO;
     sheng_pen_scroll_engine_init(&_scrollEngine);
+    sheng_pen_click_tracker_init(&_clickTracker);
 }
 
 - (void)startInertiaTimer {
@@ -1364,35 +1423,63 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     CFRelease(ev);
 }
 
-- (void)postSyntheticScrollDx:(int32_t)dx dy:(int32_t)dy {
-    if (dx == 0 && dy == 0) return;
+- (void)postSyntheticScrollDx:(int32_t)dx
+                           dy:(int32_t)dy
+                  scrollPhase:(ShengPenScrollPhase)scrollPhase
+                momentumPhase:(ShengPenMomentumPhase)momentumPhase {
+    if (dx == 0 && dy == 0 &&
+        scrollPhase == SHENG_SCROLL_PHASE_NONE &&
+        momentumPhase == SHENG_MOMENTUM_NONE) {
+        return;
+    }
     CGEventRef ev = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitPixel, 2, dy, dx, 0);
+    if (!ev) return;
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventIsContinuous, 1);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventScrollPhase, (int64_t)scrollPhase);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventMomentumPhase, (int64_t)momentumPhase);
     [self postTaggedEvent:ev];
 }
 
-- (void)postSyntheticLeftClickAt:(CGPoint)pt {
-    uint64_t nowMs = monotonicNowMs();
-    double dblMs = [NSEvent doubleClickInterval] * 1000.0;
-    double dist = hypot(pt.x - _lastSyntheticClickPt.x, pt.y - _lastSyntheticClickPt.y);
-    if (_lastSyntheticClickMs > 0 && nowMs >= _lastSyntheticClickMs &&
-        (double)(nowMs - _lastSyntheticClickMs) <= dblMs && dist <= 8.0) {
-        _syntheticClickCount = (_syntheticClickCount < 3) ? (_syntheticClickCount + 1) : 1;
-    } else {
-        _syntheticClickCount = 1;
-    }
-    _lastSyntheticClickMs = nowMs;
-    _lastSyntheticClickPt = pt;
-
-    CGEventRef down = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
-    CGEventRef up   = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
-    if (down) {
-        CGEventSetIntegerValueField(down, kCGMouseEventClickState, _syntheticClickCount);
-        [self postTaggedEvent:down];
-    }
+- (void)flushPendingSyntheticLeftUp {
+    if (!_pendingSyntheticUp) return;
+    CGPoint pt = _pendingSyntheticUpPt;
+    int64_t count = _pendingSyntheticUpClickCount;
+    _pendingSyntheticUp = NO;
+    _pendingSyntheticUpGen++;
+    CGEventRef up = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
     if (up) {
-        CGEventSetIntegerValueField(up, kCGMouseEventClickState, _syntheticClickCount);
+        CGEventSetIntegerValueField(up, kCGMouseEventClickState, count);
         [self postTaggedEvent:up];
     }
+}
+
+- (void)postSyntheticLeftClickAt:(CGPoint)pt {
+    // Preserve strict Down -> Up ordering if another tap arrives within 12 ms.
+    [self flushPendingSyntheticLeftUp];
+
+    uint64_t nowMs = monotonicNowMs();
+    int64_t clickCount = (int64_t)sheng_pen_click_tracker_next(&_clickTracker, pt.x, pt.y, nowMs);
+
+    CGEventRef down = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
+    if (down) {
+        CGEventSetIntegerValueField(down, kCGMouseEventClickState, clickCount);
+        [self postTaggedEvent:down];
+    }
+
+    _pendingSyntheticUp = YES;
+    _pendingSyntheticUpPt = pt;
+    _pendingSyntheticUpClickCount = clickCount;
+    uint64_t gen = ++_pendingSyntheticUpGen;
+
+    __weak ShengPenEventEngine *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        ShengPenEventEngine *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf->_pendingSyntheticUp || strongSelf->_pendingSyntheticUpGen != gen) {
+            return;
+        }
+        [strongSelf flushPendingSyntheticLeftUp];
+    });
 }
 
 - (void)postSyntheticMouseClick:(CGEventType)downType upType:(CGEventType)upType button:(CGMouseButton)btn {
@@ -1425,7 +1512,10 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         [self postSyntheticLeftClickAt:CGPointMake(out->clickX, out->clickY)];
     }
     if (out->emitScroll) {
-        [self postSyntheticScrollDx:out->scrollDx dy:out->scrollDy];
+        [self postSyntheticScrollDx:out->scrollDx
+                                 dy:out->scrollDy
+                        scrollPhase:out->scrollPhase
+                      momentumPhase:out->momentumPhase];
     }
     if (out->startInertiaTimer) {
         [self startInertiaTimer];
@@ -1521,19 +1611,39 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
                 CFRelease(subroleRef);
             }
 
-            // Detect title bar hits on AXWindow elements (top 36pt of window frame).
-            if (roleStr && [roleStr isEqualToString:@"AXWindow"]) {
-                CFTypeRef posRef = NULL;
-                if (AXUIElementCopyAttributeValue(elem, kAXPositionAttribute, &posRef) == kAXErrorSuccess && posRef) {
-                    if (CFGetTypeID(posRef) == AXValueGetTypeID()) {
-                        CGPoint winPos = CGPointZero;
-                        if (AXValueGetValue((AXValueRef)posRef, kAXValueTypeCGPoint, &winPos)) {
-                            if (pt.y >= winPos.y && pt.y <= winPos.y + 36.0) {
-                                roleStr = @"AXTitleBar";
+            // Detect macOS 15/27 52pt unified titlebar hits on AXWindow or child
+            // AXGroup / AXStaticText / AXToolbar / AXUnknown elements via kAXWindowAttribute.
+            if (!roleStr || (!sheng_pen_ax_role_is_interactive_bypass(roleStr.UTF8String) &&
+                             ([roleStr isEqualToString:@"AXWindow"] ||
+                              [roleStr isEqualToString:@"AXGroup"] ||
+                              [roleStr isEqualToString:@"AXStaticText"] ||
+                              [roleStr isEqualToString:@"AXToolbar"] ||
+                              [roleStr isEqualToString:@"AXUnknown"]))) {
+                AXUIElementRef winElem = NULL;
+                CFTypeRef winRef = NULL;
+                if (roleStr && [roleStr isEqualToString:@"AXWindow"]) {
+                    winElem = elem;
+                } else if (AXUIElementCopyAttributeValue(elem, kAXWindowAttribute, &winRef) == kAXErrorSuccess && winRef) {
+                    if (CFGetTypeID(winRef) == AXUIElementGetTypeID()) {
+                        winElem = (AXUIElementRef)winRef;
+                    }
+                }
+                if (winElem) {
+                    CFTypeRef posRef = NULL;
+                    if (AXUIElementCopyAttributeValue(winElem, kAXPositionAttribute, &posRef) == kAXErrorSuccess && posRef) {
+                        if (CFGetTypeID(posRef) == AXValueGetTypeID()) {
+                            CGPoint winPos = CGPointZero;
+                            if (AXValueGetValue((AXValueRef)posRef, kAXValueTypeCGPoint, &winPos)) {
+                                if (pt.y >= winPos.y && pt.y <= winPos.y + 52.0) {
+                                    roleStr = @"AXTitleBar";
+                                }
                             }
                         }
+                        CFRelease(posRef);
                     }
-                    CFRelease(posRef);
+                }
+                if (winRef) {
+                    CFRelease(winRef);
                 }
             }
 
@@ -1653,11 +1763,17 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 - (CGEventRef)handleTapEvent:(CGEventRef)event type:(CGEventType)type {
     // Safety guard: reset gesture/key state before re-enabling if macOS disabled our tap.
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        ShengPenScrollOutput cancelOut;
+        sheng_pen_scroll_on_cancel_all(&_scrollEngine, &cancelOut);
+        [self applyScrollOutput:&cancelOut];
         [self stopInertiaTimer];
+        [self flushPendingSyntheticLeftUp];
         sheng_pen_scroll_engine_init(&_scrollEngine);
         os_unfair_lock_lock(&_correlatorLock);
         sheng_pen_key_correlator_init(&_correlator);
         os_unfair_lock_unlock(&_correlatorLock);
+        _consumedHoldRightDown = NO;
+        _consumedHoldOtherDown = NO;
         if (!atomic_load(&_hidEverDelivered)) {
             [self refreshKernelR2BaselineNow];
         }
@@ -1673,6 +1789,18 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     }
 
     uint64_t nowMs = monotonicNowMs();
+
+    // Proximity leave cancels active PENDING/SCROLLING touch states cleanly
+    // without firing a phantom click and without killing natural inertia coasting.
+    if (type == kCGEventTabletProximity) {
+        int64_t enterProx = CGEventGetIntegerValueField(event, kCGTabletProximityEventEnterProximity);
+        if (enterProx == 0) {
+            ShengPenScrollOutput proxOut;
+            sheng_pen_scroll_on_proximity_leave(&_scrollEngine, nowMs, &proxOut);
+            [self applyScrollOutput:&proxOut];
+        }
+        return event;
+    }
 
     // Physical scroll wheel cancels any running stylus inertia immediately.
     if (type == kCGEventScrollWheel) {
@@ -1718,8 +1846,44 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         return NULL; // Consumed Focus Pen key
     }
 
+    // Defensive Right/Other mouse handling ONLY while HoldScroll side button is active
+    // (prevents kernel barrel buttons |= 2/4 from popping context menus or blocking hover scroll).
+    if (type == kCGEventRightMouseDown || type == kCGEventRightMouseDragged || type == kCGEventRightMouseUp ||
+        type == kCGEventOtherMouseDown || type == kCGEventOtherMouseDragged || type == kCGEventOtherMouseUp) {
+        BOOL isRight = (type == kCGEventRightMouseDown || type == kCGEventRightMouseDragged || type == kCGEventRightMouseUp);
+        BOOL isDown  = (type == kCGEventRightMouseDown || type == kCGEventOtherMouseDown);
+        BOOL isDrag  = (type == kCGEventRightMouseDragged || type == kCGEventOtherMouseDragged);
+        BOOL holdScroll = [self isHoldScrollKeyHeld];
+
+        if (isDown) {
+            if (!holdScroll) return event;
+            if (isRight) _consumedHoldRightDown = YES;
+            else _consumedHoldOtherDown = YES;
+            return NULL;
+        }
+        if (isDrag) {
+            if (!holdScroll) return event;
+            CGPoint pt = CGEventGetLocation(event);
+            ShengPenScrollOutput out;
+            sheng_pen_scroll_on_move(&_scrollEngine, &_config, pt.x, pt.y, nowMs, 0, 1, &out);
+            [self applyScrollOutput:&out];
+            return NULL;
+        }
+        // Up: only consume if we consumed the matching Down.
+        if (isRight && _consumedHoldRightDown) {
+            _consumedHoldRightDown = NO;
+            return NULL;
+        }
+        if (!isRight && _consumedHoldOtherDown) {
+            _consumedHoldOtherDown = NO;
+            return NULL;
+        }
+        return event;
+    }
+
     // 2. Smooth stylus scroll engine (Hold-Button & Smart Global)
     if (type == kCGEventLeftMouseDown) {
+        [self flushPendingSyntheticLeftUp];
         int64_t subtype = CGEventGetIntegerValueField(event, kCGMouseEventSubtype);
         BOOL isStylus = (subtype == kCGEventMouseSubtypeTabletPoint ||
                          subtype == kCGEventMouseSubtypeTabletProximity);
@@ -1985,13 +2149,13 @@ static NSArray<NSString *> *buttonActionDisplayTitles(void) {
     threshLbl.frame = NSMakeRect(14, 146, 96, 20);
     [sc addSubview:threshLbl];
 
-    self.thresholdSlider = [NSSlider sliderWithValue:6.0 minValue:4.0 maxValue:12.0
+    self.thresholdSlider = [NSSlider sliderWithValue:SHENG_PEN_DRAG_THRESHOLD_DEFAULT minValue:4.0 maxValue:24.0
                                               target:self action:@selector(sliderChanged:)];
     self.thresholdSlider.frame = NSMakeRect(114, 144, 326, 22);
     self.thresholdSlider.continuous = YES;
     [sc addSubview:self.thresholdSlider];
 
-    self.thresholdValueLabel = [NSTextField labelWithString:@"6 pt"];
+    self.thresholdValueLabel = [NSTextField labelWithString:@"10 pt"];
     self.thresholdValueLabel.frame = NSMakeRect(448, 146, 52, 20);
     self.thresholdValueLabel.alignment = NSTextAlignmentRight;
     [sc addSubview:self.thresholdValueLabel];
