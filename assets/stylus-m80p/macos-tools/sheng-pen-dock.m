@@ -265,9 +265,10 @@ static int32_t readBlePowerSourceBatteryPercent(const char *productName) {
         id curObj = desc[@kIOPSCurrentCapacityKey];
         if (![curObj isKindOfClass:[NSNumber class]]) continue;
         double cur = [curObj doubleValue];
-        if (cur < 0.0) continue;
+        if (!isfinite(cur) || cur < 0.0) continue;
         id maxObj = desc[@kIOPSMaxCapacityKey];
         double maxCap = [maxObj isKindOfClass:[NSNumber class]] ? [maxObj doubleValue] : 100.0;
+        if (!isfinite(maxCap) || maxCap <= 0.0) maxCap = 100.0;
 
         int32_t pct = (maxCap > 0.0 && maxCap != 100.0)
             ? (int32_t)llround((cur * 100.0) / maxCap)
@@ -988,7 +989,7 @@ static void postLocalNotificationIfEnabled(NSString *identifier, NSString *title
 @class ShengPenEventEngine;
 
 @interface ShengPenHidBridge : NSObject
-@property (nonatomic, weak) ShengPenEventEngine *engine;
+@property (atomic, weak) ShengPenEventEngine *engine;
 - (BOOL)isCancelled;
 - (void)markCancelled;
 @end
@@ -1022,6 +1023,7 @@ static void postLocalNotificationIfEnabled(NSString *identifier, NSString *title
 - (instancetype)initWithConfig:(const ShengPenUserConfig *)cfg;
 - (void)updateConfig:(const ShengPenUserConfig *)cfg;
 - (void)syncRunningState;
+- (void)syncKernelR2BaselineFromDiag:(const ShengPenKernelDiag *)diag nowMs:(uint64_t)nowMs;
 - (void)stop;
 - (void)handleHidUsage:(uint32_t)usage pressed:(BOOL)pressed;
 - (void)handleHidDeviceRemoved;
@@ -1081,6 +1083,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     AXUIElementRef        _axSystemWide;
     uint32_t              _lastKernelR2Count;
     BOOL                  _hasKernelR2Baseline;
+    uint64_t              _lastPenKeyDownMs;
     uint64_t              _lastSyntheticClickMs;
     CGPoint               _lastSyntheticClickPt;
     int64_t               _syntheticClickCount;
@@ -1205,6 +1208,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     sheng_pen_key_correlator_init(&_correlator);
     os_unfair_lock_unlock(&_correlatorLock);
     atomic_store(&_hidEverDelivered, false);
+    _lastPenKeyDownMs = 0ull;
     sheng_pen_scroll_engine_init(&_scrollEngine);
 
     // Baseline kernel [pen] r2 counter for fallback key correlation if IOHIDManager
@@ -1275,6 +1279,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     sheng_pen_key_correlator_init(&_correlator);
     os_unfair_lock_unlock(&_correlatorLock);
     atomic_store(&_hidEverDelivered, false);
+    _lastPenKeyDownMs = 0ull;
     sheng_pen_scroll_engine_init(&_scrollEngine);
 }
 
@@ -1553,6 +1558,40 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     if (outEditable) *outEditable = editable;
 }
 
+- (BOOL)hasAnyInterceptedKeySlot {
+    BOOL active = NO;
+    os_unfair_lock_lock(&_correlatorLock);
+    for (int s = (int)SHENG_PEN_KEY_LOWER; s < (int)SHENG_PEN_KEY_SLOTS; ++s) {
+        if (_correlator.cgInterceptedActive[s]) {
+            active = YES;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&_correlatorLock);
+    return active;
+}
+
+- (void)refreshKernelR2BaselineNow {
+    ShengPenDockSnapshot diagSnap;
+    memset(&diagSnap, 0, sizeof(diagSnap));
+    populateKernelDiag(&diagSnap);
+    if (diagSnap.diag.present) {
+        _lastKernelR2Count = diagSnap.diag.r2Count;
+        _hasKernelR2Baseline = YES;
+    }
+}
+
+- (void)syncKernelR2BaselineFromDiag:(const ShengPenKernelDiag *)diag nowMs:(uint64_t)nowMs {
+    if (!diag || !diag->present || atomic_load(&_hidEverDelivered)) return;
+    if ([self hasAnyInterceptedKeySlot]) return;
+    if (_lastPenKeyDownMs > 0ull && nowMs >= _lastPenKeyDownMs &&
+        (nowMs - _lastPenKeyDownMs) < 150ull) {
+        return;
+    }
+    _lastKernelR2Count = diag->r2Count;
+    _hasKernelR2Baseline = YES;
+}
+
 - (BOOL)matchFocusPenKeyEventForSlot:(ShengPenKeySlot)slot
                            isKeyDown:(BOOL)isKeyDown
                         isAutoRepeat:(BOOL)isAutoRepeat
@@ -1561,7 +1600,25 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     int matched = sheng_pen_key_correlator_match_cg_event(
         &_correlator, slot, isKeyDown ? 1 : 0, isAutoRepeat ? 1 : 0, nowMs);
     os_unfair_lock_unlock(&_correlatorLock);
-    if (matched) return YES;
+    if (matched) {
+        if (isKeyDown && !isAutoRepeat) {
+            _lastPenKeyDownMs = nowMs;
+        } else if (!isKeyDown && !atomic_load(&_hidEverDelivered)) {
+            // Absorb the BLE Report 2 key-release r2Count increment immediately and
+            // once more after 80 ms so it can never hijack a later main keyboard press.
+            [self refreshKernelR2BaselineNow];
+            __weak ShengPenEventEngine *weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{
+                ShengPenEventEngine *strongSelf = weakSelf;
+                if (!strongSelf || atomic_load(&strongSelf->_hidEverDelivered)) return;
+                if (![strongSelf hasAnyInterceptedKeySlot]) {
+                    [strongSelf refreshKernelR2BaselineNow];
+                }
+            });
+        }
+        return YES;
+    }
 
     // Fallback when IOHIDManager has not delivered keyboard reports (e.g. macOS
     // Accessibility granted without separate Input Monitoring permission):
@@ -1582,7 +1639,10 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
                 matched = sheng_pen_key_correlator_match_cg_event(
                     &_correlator, slot, 1, 0, nowMs);
                 os_unfair_lock_unlock(&_correlatorLock);
-                return (matched != 0);
+                if (matched) {
+                    _lastPenKeyDownMs = nowMs;
+                    return YES;
+                }
             }
         }
     }
@@ -1591,8 +1651,16 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 }
 
 - (CGEventRef)handleTapEvent:(CGEventRef)event type:(CGEventType)type {
-    // Safety guard: immediately re-enable if macOS disables our tap on timeout/user input.
+    // Safety guard: reset gesture/key state before re-enabling if macOS disabled our tap.
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        [self stopInertiaTimer];
+        sheng_pen_scroll_engine_init(&_scrollEngine);
+        os_unfair_lock_lock(&_correlatorLock);
+        sheng_pen_key_correlator_init(&_correlator);
+        os_unfair_lock_unlock(&_correlatorLock);
+        if (!atomic_load(&_hidEverDelivered)) {
+            [self refreshKernelR2BaselineNow];
+        }
         if (_eventTap) {
             CGEventTapEnable(_eventTap, true);
         }
@@ -1690,7 +1758,9 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     if (type == kCGEventLeftMouseDragged || type == kCGEventMouseMoved) {
         BOOL isDragged = (type == kCGEventLeftMouseDragged);
         BOOL holdScroll = [self isHoldScrollKeyHeld];
-        if (!isDragged && !holdScroll && _scrollEngine.state != SHENG_SCROLL_STATE_SCROLLING) {
+        if (!isDragged && !holdScroll &&
+            _scrollEngine.state != SHENG_SCROLL_STATE_SCROLLING &&
+            _scrollEngine.state != SHENG_SCROLL_STATE_PENDING) {
             return event;
         }
         if (isDragged && _scrollEngine.state == SHENG_SCROLL_STATE_IDLE) {
@@ -2490,9 +2560,10 @@ static NSArray<NSString *> *buttonActionDisplayTitles(void) {
         self.lastSnap = snap;
         self.lastView = view;
 
-        if (self.eventEngine.needsTap && !self.eventEngine.isRunning) {
+        if (self.eventEngine.needsTap || self.eventEngine.isRunning) {
             [self.eventEngine syncRunningState];
         }
+        [self.eventEngine syncKernelR2BaselineFromDiag:&snap.diag nowMs:snap.nowMs];
 
         [self dispatchNotificationsForMask:notifyMask view:&view];
         [self updateUiFromSnapshot:&snap view:&view];

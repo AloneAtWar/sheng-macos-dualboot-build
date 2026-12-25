@@ -515,6 +515,16 @@ static void test_settings_key_correlator_and_keyboard_isolation() {
     // Exact boundary (80ms) matches cleanly on fresh report
     sheng_pen_key_correlator_record_hid(&corr, SHENG_PEN_KEY_FOCUS, 1, 6000ull);
     assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_FOCUS, 1, 0, 6080ull) == 1);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_FOCUS, 0, 0, 6150ull) == 1);
+
+    // 4. [Regression B2-3] Unpaired KeyUp with hasHidUp==1 within 80ms MUST NOT be swallowed
+    //    when cgInterceptedActive==0 (i.e. KeyDown was passed through to macOS).
+    sheng_pen_key_correlator_init(&corr);
+    sheng_pen_key_correlator_record_hid(&corr, SHENG_PEN_KEY_LOWER, 0, 7000ull);
+    assert(corr.hasHidUp[SHENG_PEN_KEY_LOWER] == 1u);
+    assert(corr.cgInterceptedActive[SHENG_PEN_KEY_LOWER] == 0u);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 0, 0, 7010ull) == 0);
+    assert(corr.hasHidUp[SHENG_PEN_KEY_LOWER] == 0u);
 
     printf("[PASS] test_settings_key_correlator_and_keyboard_isolation\n");
 }
@@ -691,6 +701,27 @@ static void test_settings_scroll_inertia_hover_and_smooth_page() {
     assert(out.startInertiaTimer == 1u && eng.state == SHENG_SCROLL_STATE_INERTIA);
     sheng_pen_scroll_cancel_inertia(&eng, &out);
     assert(eng.state == SHENG_SCROLL_STATE_IDLE);
+
+    // 5. [Regression B2-2] Non-dragged MouseMoved self-heals missed LeftMouseUp from
+    //    both PENDING and SCROLLING (holdHoverMode==0) with ZERO scroll emitted.
+    cfg.scrollMode = SHENG_SCROLL_SMART_GLOBAL;
+    // 5a. Recovery from PENDING
+    sheng_pen_scroll_on_down(&eng, &cfg, 300.0, 300.0, 9000ull, SHENG_DRAG_SMART_SCROLL, &out);
+    assert(eng.state == SHENG_SCROLL_STATE_PENDING && eng.holdHoverMode == 0u);
+    sheng_pen_scroll_on_move(&eng, &cfg, 320.0, 260.0, 9016ull, 0, 0, &out);
+    assert(eng.state == SHENG_SCROLL_STATE_IDLE);
+    assert(out.consumeEvent == 0u && out.emitClick == 0u && out.emitScroll == 0u && out.startInertiaTimer == 0u);
+
+    // 5b. Recovery from SCROLLING (holdHoverMode==0) -> never scrolls on mouse/trackpad hover
+    sheng_pen_scroll_on_down(&eng, &cfg, 300.0, 300.0, 10000ull, SHENG_DRAG_SMART_SCROLL, &out);
+    sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 280.0, 10016ull, 1, 0, &out);
+    assert(eng.state == SHENG_SCROLL_STATE_SCROLLING && eng.holdHoverMode == 0u && out.emitScroll == 1u);
+    sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 240.0, 10032ull, 0, 0, &out); // missed LeftMouseUp -> MouseMoved
+    assert(eng.state == SHENG_SCROLL_STATE_IDLE);
+    assert(out.consumeEvent == 0u && out.emitScroll == 0u && out.startInertiaTimer == 0u);
+    // Subsequent plain mouse moves remain IDLE with zero scroll
+    sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 200.0, 10048ull, 0, 0, &out);
+    assert(eng.state == SHENG_SCROLL_STATE_IDLE && out.consumeEvent == 0u && out.emitScroll == 0u);
 
     printf("[PASS] test_settings_scroll_inertia_hover_and_smooth_page\n");
 }

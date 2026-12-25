@@ -351,19 +351,16 @@ static inline int sheng_pen_key_correlator_match_cg_event(ShengPenKeyCorrelator 
         return 0;
     }
 
-    // KeyUp: match if we intercepted the paired KeyDown, or within HID release window.
+    // KeyUp: ONLY match if we intercepted the paired KeyDown. Never consume an
+    // unpaired KeyUp whose KeyDown was passed through (prevents stuck key repeat).
     if (corr->cgInterceptedActive[slot]) {
         corr->cgInterceptedActive[slot] = 0u;
         corr->hidPressed[slot] = 0u;
         corr->hasHidDown[slot] = 0u;
-        return 1;
-    }
-    if (corr->hasHidUp[slot] &&
-        now_ms >= corr->lastHidUpMs[slot] &&
-        (now_ms - corr->lastHidUpMs[slot]) <= SHENG_PEN_KEY_CORRELATE_WINDOW_MS) {
         corr->hasHidUp[slot] = 0u;
         return 1;
     }
+    corr->hasHidUp[slot] = 0u;
     return 0;
 }
 
@@ -650,6 +647,16 @@ static inline void sheng_pen_scroll_on_move(ShengPenScrollEngine *eng,
     }
 
     if (eng->state == SHENG_SCROLL_STATE_PENDING) {
+        if (!is_dragged && !eng->holdHoverMode) {
+            // Missed LeftMouseUp: left button is no longer down -> self-heal cleanly to IDLE.
+            eng->state = SHENG_SCROLL_STATE_IDLE;
+            eng->velX = 0.0;
+            eng->velY = 0.0;
+            eng->accumX = 0.0;
+            eng->accumY = 0.0;
+            if (out) *out = res;
+            return;
+        }
         res.consumeEvent = is_dragged ? 1u : 0u;
         const double total_dx = x - eng->downX;
         const double total_dy = y - eng->downY;
@@ -679,6 +686,17 @@ static inline void sheng_pen_scroll_on_move(ShengPenScrollEngine *eng,
     }
 
     // SHENG_SCROLL_STATE_SCROLLING
+    if (!is_dragged && !eng->holdHoverMode) {
+        // Missed LeftMouseUp or interleaved plain MouseMoved -> self-heal cleanly to IDLE
+        // without emitting any scroll deltas on mouse/trackpad hover.
+        eng->state = SHENG_SCROLL_STATE_IDLE;
+        eng->velX = 0.0;
+        eng->velY = 0.0;
+        eng->accumX = 0.0;
+        eng->accumY = 0.0;
+        if (out) *out = res;
+        return;
+    }
     if (eng->holdHoverMode && !hold_scroll_key_down) {
         sheng_pen_scroll_enter_inertia_or_idle(eng, cfg, now_ms, &res);
         if (out) *out = res;
