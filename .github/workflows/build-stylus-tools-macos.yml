@@ -2,6 +2,11 @@ name: Build Stylus macOS Apps (ShengPenDock + PenEventProbe)
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'GitHub macOS arm64 runner label'
+        required: false
+        default: 'macos-26'
   push:
     branches:
       - feat/focus-pen-m80p
@@ -17,7 +22,7 @@ concurrency:
 
 jobs:
   build-stylus-tools:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 20
 
     steps:
