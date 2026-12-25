@@ -82,17 +82,18 @@ struct PressureHistory {
         if (count < capacity) ++count;
     }
 
-    // Match the closest positive BLE pressure sample around onsetNs without
-    // borrowing force from before liftNs or across an intermediate zero report.
-    Report forOnset(uint64_t onsetNs, uint64_t liftNs) const {
+    // Match the closest positive BLE pressure sample (>= minForce) around onsetNs
+    // without borrowing force from before liftNs or across an intermediate sub-threshold report.
+    Report forOnset(uint64_t onsetNs, uint64_t liftNs, uint16_t minForce = 1u) const {
         Report closest = {0, 0};
         uint64_t best = pressureStartWaitNs + pressureLeadNs + 1ull;
         uint64_t latestZeroBeforeOnset = liftNs;
+        const uint16_t floor = minForce ? minForce : 1u;
         for (unsigned i = 0; i < count; ++i) {
             const Report &r = reports[(next + capacity - 1u - i) % capacity];
             if (r.ns <= liftNs || (r.ns < onsetNs && onsetNs - r.ns > pressureLeadNs)) break;
             if (r.ns > onsetNs && r.ns - onsetNs > pressureStartWaitNs) continue;
-            if (!r.force) {
+            if (r.force < floor) {
                 if (r.ns <= onsetNs && r.ns > latestZeroBeforeOnset) latestZeroBeforeOnset = r.ns;
                 continue;
             }
@@ -162,10 +163,37 @@ struct Output {
     bool lifting = false;
 };
 
+struct Config {
+    uint32_t tipDownThresh = 180u;      // BLE raw onset threshold (filters 1..164 hover noise)
+    uint32_t tipUpThresh = 80u;         // BLE raw release hysteresis (clamped <= tipDownThresh)
+    uint32_t bleStaleMs = 360u;         // Held-contact BLE stale window ms (covers 3x105ms BLE gaps)
+    uint32_t tapSlopRaw = 60u;          // Click-anchor deadzone in 0.1-px units (60 = 6px = 3.0pt; 0=off)
+    uint32_t tipStrengthMin = 0u;       // Optional 240 Hz capacitive contact floor (0=observe-only)
+    uint32_t liftStrengthDropPct = 0u;  // Optional 2-frame fast-lift % of peak strength (0=observe-only)
+
+    uint32_t effectiveTipDown() const {
+        return tipDownThresh > pressureMax ? pressureMax : tipDownThresh;
+    }
+
+    uint32_t effectiveTipUp() const {
+        const uint32_t td = effectiveTipDown();
+        const uint32_t tu = tipUpThresh > pressureMax ? pressureMax : tipUpThresh;
+        return tu > td ? td : tu;
+    }
+
+    uint64_t effectiveBleStaleNs() const {
+        uint32_t ms = bleStaleMs;
+        if (ms < 40u) ms = 40u;
+        if (ms > 1000u) ms = 1000u;
+        return static_cast<uint64_t>(ms) * 1000000ull;
+    }
+};
+
 struct StrokeState {
     bool inRange = false;
     bool tipDown = false;
     bool edgeStarted = false;
+    bool dragLatched = false;
     unsigned hoverMisses = 0;
     uint64_t lastCoordNs = 0;
     uint64_t lastBleTsNs = 0;
@@ -174,17 +202,30 @@ struct StrokeState {
     uint64_t liftNs = 0;
     int lastX = 0, lastY = 0, lastTx = 0, lastTy = 0;
     int lastContactX = 0, lastContactY = 0, lastContactTx = 0, lastContactTy = 0;
+    int anchorX = 0, anchorY = 0;
+    int contactPeakStrength = 0;
+    unsigned lowStrengthStreak = 0;
     PressureHistory history;
     BleCadence cadence;
 
-    void recordBle(uint32_t rawPressure, uint64_t bleTsNs, bool bleConnected) {
+    void stampLift(uint64_t nowNs) {
+        if (nowNs > liftNs) liftNs = nowNs;
+        if (lastCoordNs > liftNs) liftNs = lastCoordNs;
+        if (lastBleTsNs > liftNs) liftNs = lastBleTsNs;
+    }
+
+    void recordBle(uint32_t rawPressure, uint64_t bleTsNs, bool bleConnected,
+                   const Config &cfg = Config{}) {
         if (!bleConnected || !bleTsNs) return;
         const uint16_t clamped = static_cast<uint16_t>(rawPressure > pressureMax ? pressureMax : rawPressure);
+        const uint32_t tu = cfg.effectiveTipUp();
+        const uint32_t holdMin = tu ? tu : 1u;
         if (bleTsNs != lastBleTsNs) {
-            history.append(bleTsNs, clamped);
-            cadence.observe(bleTsNs, clamped > 0);
+            const bool belowRelease = (clamped == 0u || clamped < holdMin);
+            history.append(bleTsNs, belowRelease ? 0u : clamped);
+            cadence.observe(bleTsNs, !belowRelease);
             lastBleTsNs = bleTsNs;
-            if (clamped > 0) {
+            if (!belowRelease) {
                 if (bleTsNs > lastPositiveBleNs) lastPositiveBleNs = bleTsNs;
             } else {
                 if (bleTsNs > lastZeroBleNs) lastZeroBleNs = bleTsNs;
@@ -192,18 +233,26 @@ struct StrokeState {
         }
     }
 
-    unsigned resolvePressure(uint64_t nowNs, uint32_t rawPressure, uint64_t bleTsNs, bool bleConnected) const {
+    unsigned resolvePressure(uint64_t nowNs, uint32_t rawPressure, uint64_t bleTsNs,
+                             bool bleConnected, const Config &cfg = Config{}) const {
         if (!bleConnected || !bleTsNs || nowNs < bleTsNs) return 0;
         const uint32_t clamped = rawPressure > pressureMax ? pressureMax : rawPressure;
         if (!clamped) return 0;
         if (lastZeroBleNs && bleTsNs <= lastZeroBleNs) return 0;
         const uint64_t age = nowNs - bleTsNs;
+        const uint64_t staleNs = cfg.effectiveBleStaleNs();
         if (tipDown) {
-            return age < cadence.maxAgeNs ? clamped : 0;
+            const uint32_t tu = cfg.effectiveTipUp();
+            const uint32_t holdMin = tu ? tu : 1u;
+            if (clamped < holdMin) return 0;
+            return age < staleNs ? clamped : 0;
         }
         if (liftNs && bleTsNs <= liftNs) return 0;
-        const uint64_t onsetLimit = cadence.maxAgeNs < pressureInputMaxAgeNs
-            ? cadence.maxAgeNs
+        const uint32_t td = cfg.effectiveTipDown();
+        const uint32_t onsetMin = td ? td : 1u;
+        if (clamped < onsetMin) return 0;
+        const uint64_t onsetLimit = staleNs < pressureInputMaxAgeNs
+            ? staleNs
             : pressureInputMaxAgeNs;
         return age < onsetLimit ? clamped : 0;
     }
@@ -215,13 +264,42 @@ struct StrokeState {
     }
 
     Output onFrame(uint64_t nowNs, int x, int y, int tx, int ty,
-                   uint32_t blePressure, uint64_t bleTsNs, bool bleConnected) {
-        recordBle(blePressure, bleTsNs, bleConnected);
-        unsigned pressure = resolvePressure(nowNs, blePressure, bleTsNs, bleConnected);
+                   uint32_t blePressure, uint64_t bleTsNs, bool bleConnected,
+                   int tipStrength = 0, const Config &cfg = Config{}) {
+        recordBle(blePressure, bleTsNs, bleConnected, cfg);
+        unsigned pressure = resolvePressure(nowNs, blePressure, bleTsNs, bleConnected, cfg);
+        const uint32_t td = cfg.effectiveTipDown();
+        const uint16_t onsetMin = static_cast<uint16_t>(td ? td : 1u);
         if (!tipDown && !pressure && bleConnected) {
-            const auto onset = history.forOnset(nowNs, liftNs);
-            if (onset.force && (!lastZeroBleNs || onset.ns > lastZeroBleNs)) {
+            const auto onset = history.forOnset(nowNs, liftNs, onsetMin);
+            if (onset.force >= onsetMin && (!lastZeroBleNs || onset.ns > lastZeroBleNs)) {
                 pressure = onset.force;
+            }
+        }
+
+        // Optional 240 Hz capacitive floor at onset (0 = observe-only).
+        if (!tipDown && pressure > 0u && cfg.tipStrengthMin > 0u &&
+            tipStrength < static_cast<int>(cfg.tipStrengthMin)) {
+            pressure = 0u;
+        }
+
+        // Track contact peak strength & optional 2-frame fast-lift on capacitive plunge.
+        if (tipDown && pressure > 0u) {
+            if (tipStrength > contactPeakStrength) contactPeakStrength = tipStrength;
+            if (cfg.liftStrengthDropPct > 0u && contactPeakStrength > 0) {
+                const int64_t lhs = static_cast<int64_t>(tipStrength) * 100LL;
+                const int64_t rhs = static_cast<int64_t>(contactPeakStrength) *
+                                    static_cast<int64_t>(cfg.liftStrengthDropPct);
+                if (lhs < rhs) {
+                    ++lowStrengthStreak;
+                } else {
+                    lowStrengthStreak = 0u;
+                }
+                if (lowStrengthStreak >= 2u) {
+                    pressure = 0u;
+                }
+            } else {
+                lowStrengthStreak = 0u;
             }
         }
 
@@ -235,30 +313,51 @@ struct StrokeState {
         out.pressure = pressure;
 
         if (lifting) {
-            out.x = lastContactX;
-            out.y = lastContactY;
+            const int liftX = dragLatched ? anchorX : lastContactX;
+            const int liftY = dragLatched ? anchorY : lastContactY;
+            out.x = liftX;
+            out.y = liftY;
             out.tx = lastContactTx;
             out.ty = lastContactTy;
-            liftNs = nowNs;
+            stampLift(nowNs);
             tipDown = false;
             edgeStarted = false;
-            lastX = lastContactX;
-            lastY = lastContactY;
+            dragLatched = false;
+            contactPeakStrength = 0;
+            lowStrengthStreak = 0u;
+            lastX = liftX;
+            lastY = liftY;
             lastTx = lastContactTx;
             lastTy = lastContactTy;
         } else if (nextTipDown) {
-            if (!tipDown) edgeStarted = atRawPanelEdge(x, y);
+            if (!tipDown) {
+                edgeStarted = atRawPanelEdge(x, y);
+                anchorX = x;
+                anchorY = y;
+                dragLatched = (cfg.tapSlopRaw > 0u);
+                contactPeakStrength = tipStrength > 0 ? tipStrength : 0;
+                lowStrengthStreak = 0u;
+            } else if (dragLatched) {
+                const int64_t dx = static_cast<int64_t>(x) - static_cast<int64_t>(anchorX);
+                const int64_t dy = static_cast<int64_t>(y) - static_cast<int64_t>(anchorY);
+                const int64_t lim = static_cast<int64_t>(cfg.tapSlopRaw);
+                if (lim <= 0 || dx * dx + dy * dy >= lim * lim) {
+                    dragLatched = false;
+                }
+            }
+            const int emitX = dragLatched ? anchorX : x;
+            const int emitY = dragLatched ? anchorY : y;
             tipDown = true;
-            lastContactX = x;
-            lastContactY = y;
+            lastContactX = emitX;
+            lastContactY = emitY;
             lastContactTx = tx;
             lastContactTy = ty;
-            out.x = x;
-            out.y = y;
+            out.x = emitX;
+            out.y = emitY;
             out.tx = tx;
             out.ty = ty;
-            lastX = x;
-            lastY = y;
+            lastX = emitX;
+            lastY = emitY;
             lastTx = tx;
             lastTy = ty;
         } else {
@@ -278,36 +377,42 @@ struct StrokeState {
     }
 
     Output handleAbsence(uint64_t nowNs, uint32_t blePressure, uint64_t bleTsNs,
-                         bool bleConnected, bool countHoverMiss) {
+                         bool bleConnected, bool countHoverMiss,
+                         const Config &cfg = Config{}) {
         if (!inRange) return {};
-        recordBle(blePressure, bleTsNs, bleConnected);
+        recordBle(blePressure, bleTsNs, bleConnected, cfg);
         const uint64_t coordAge = nowNs >= lastCoordNs ? nowNs - lastCoordNs : 0;
 
         if (!tipDown) {
             if (countHoverMiss) ++hoverMisses;
             if ((countHoverMiss && hoverMisses >= hoverMissLimit) || coordAge >= hoverPositionAgeNs) {
-                return releaseRange();
+                return releaseRange(nowNs);
             }
             return {};
         }
 
-        const unsigned pressure = resolvePressure(nowNs, blePressure, bleTsNs, bleConnected);
+        const unsigned pressure = resolvePressure(nowNs, blePressure, bleTsNs, bleConnected, cfg);
         if (!pressure) {
-            liftNs = nowNs;
+            const int liftX = dragLatched ? anchorX : lastContactX;
+            const int liftY = dragLatched ? anchorY : lastContactY;
+            stampLift(nowNs);
             tipDown = false;
             edgeStarted = false;
-            lastX = lastContactX;
-            lastY = lastContactY;
+            dragLatched = false;
+            contactPeakStrength = 0;
+            lowStrengthStreak = 0u;
+            lastX = liftX;
+            lastY = liftY;
             lastTx = lastContactTx;
             lastTy = lastContactTy;
             if (countHoverMiss) ++hoverMisses;
             if (coordAge >= hoverPositionAgeNs || (countHoverMiss && hoverMisses >= hoverMissLimit)) {
-                return releaseRange();
+                return releaseRange(nowNs);
             }
             Output out = {};
             out.action = Action::Emit;
-            out.x = lastContactX;
-            out.y = lastContactY;
+            out.x = liftX;
+            out.y = liftY;
             out.tx = lastContactTx;
             out.ty = lastContactTy;
             out.pressure = 0;
@@ -319,16 +424,18 @@ struct StrokeState {
 
         const bool atEdge = edgeStarted || atRawPanelEdge(lastContactX, lastContactY);
         const uint64_t limit = positionAgeLimit(true, bleContactFresh(nowNs), atEdge);
-        if (coordAge >= limit) return releaseRange();
+        if (coordAge >= limit) return releaseRange(nowNs);
         return {};
     }
 
-    Output onMissedFrame(uint64_t nowNs, uint32_t blePressure, uint64_t bleTsNs, bool bleConnected) {
-        return handleAbsence(nowNs, blePressure, bleTsNs, bleConnected, true);
+    Output onMissedFrame(uint64_t nowNs, uint32_t blePressure, uint64_t bleTsNs,
+                         bool bleConnected, const Config &cfg = Config{}) {
+        return handleAbsence(nowNs, blePressure, bleTsNs, bleConnected, true, cfg);
     }
 
-    Output onTimeoutTick(uint64_t nowNs, uint32_t blePressure, uint64_t bleTsNs, bool bleConnected) {
-        return handleAbsence(nowNs, blePressure, bleTsNs, bleConnected, false);
+    Output onTimeoutTick(uint64_t nowNs, uint32_t blePressure, uint64_t bleTsNs,
+                         bool bleConnected, const Config &cfg = Config{}) {
+        return handleAbsence(nowNs, blePressure, bleTsNs, bleConnected, false, cfg);
     }
 
     uint64_t nextWaitNs(uint64_t nowNs) const {
@@ -341,21 +448,25 @@ struct StrokeState {
         return remaining < pressedWakePollNs ? remaining : pressedWakePollNs;
     }
 
-    Output releaseRange() {
+    Output releaseRange(uint64_t nowNs = 0ull) {
         if (!inRange) return {};
         Output out = {};
         out.action = Action::ReleaseRange;
-        out.x = tipDown ? lastContactX : lastX;
-        out.y = tipDown ? lastContactY : lastY;
+        out.x = tipDown ? (dragLatched ? anchorX : lastContactX) : lastX;
+        out.y = tipDown ? (dragLatched ? anchorY : lastContactY) : lastY;
         out.tx = 0;
         out.ty = 0;
         out.pressure = 0;
         out.inRange = false;
         out.tipDown = false;
         out.lifting = tipDown;
+        stampLift(nowNs);
         inRange = false;
         tipDown = false;
         edgeStarted = false;
+        dragLatched = false;
+        contactPeakStrength = 0;
+        lowStrengthStreak = 0u;
         hoverMisses = 0;
         return out;
     }
@@ -364,12 +475,17 @@ struct StrokeState {
         inRange = false;
         tipDown = false;
         edgeStarted = false;
+        dragLatched = false;
         hoverMisses = 0;
         lastCoordNs = 0;
         lastBleTsNs = 0;
         lastPositiveBleNs = 0;
         lastZeroBleNs = 0;
         liftNs = 0;
+        anchorX = 0;
+        anchorY = 0;
+        contactPeakStrength = 0;
+        lowStrengthStreak = 0u;
         history.reset();
         cadence.reset();
     }

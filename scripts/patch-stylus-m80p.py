@@ -208,6 +208,7 @@ struct ReadState {
     uint32_t rawPressure;
     uint32_t r5Len;
     uint64_t timestamp;
+    uint8_t r5Sample[8];
     bool hasReport2;
     uint32_t r2Len;
     uint64_t r2Timestamp;
@@ -342,11 +343,15 @@ static IOReturn readDeviceAction(OSObject *, void *arg0, void *, void *, void *)
         const uint64_t ts = st->report5->getTimeStamp();
         if (OSData *data = st->report5->getDataValue()) {
             const size_t len = data->getLength();
+            const uint8_t *bytes = static_cast<const uint8_t *>(data->getBytesNoCopy());
             st->r5Len = static_cast<uint32_t>(len);
+            if (bytes && len) {
+                const size_t copyLen = len < 8u ? len : 8u;
+                for (size_t k = 0; k < copyLen; ++k) st->r5Sample[k] = bytes[k];
+                for (size_t k = copyLen; k < 8u; ++k) st->r5Sample[k] = 0u;
+            }
             uint32_t pressure = 0, raw = 0;
-            if (sheng_pen_ble_decode_pressure_for_pid(st->pid, 5u,
-                                                      static_cast<const uint8_t *>(data->getBytesNoCopy()),
-                                                      len, &pressure, &raw)) {
+            if (sheng_pen_ble_decode_pressure_for_pid(st->pid, 5u, bytes, len, &pressure, &raw)) {
                 st->hasPressure = true;
                 st->pressure = pressure;
                 st->rawPressure = raw;
@@ -418,12 +423,15 @@ static unsigned sample(uint32_t *outPressure, uint64_t *outTime, uint32_t *outBu
     IOLockUnlock(gLock);
     uint32_t pressure = 0, raw = 0, r5Len = 0, r2Len = 0, buttons = 0, key = 0;
     uint64_t bestTs = 0, bestR2Ts = 0;
+    uint8_t r5Sample[8] = {};
     bool gotPressure = false, gotR2 = false;
     for (unsigned i = 0; i < count; ++i) {
         IOWorkLoop *wl = local[i].device ? local[i].device->getWorkLoop() : nullptr;
         if (!wl) continue;
-        ReadState st = {local[i].report5, local[i].report2, local[i].pid,
-                        false, 0, 0, 0, 0, false, 0, 0, 0, 0};
+        ReadState st = {};
+        st.report5 = local[i].report5;
+        st.report2 = local[i].report2;
+        st.pid = local[i].pid;
         if (wl->runAction(&readDeviceAction, local[i].device, &st) == kIOReturnSuccess) {
             if (st.r5Len) r5Len = st.r5Len;
             if (st.r2Len) r2Len = st.r2Len;
@@ -432,6 +440,7 @@ static unsigned sample(uint32_t *outPressure, uint64_t *outTime, uint32_t *outBu
                 pressure = st.pressure;
                 raw = st.rawPressure;
                 bestTs = st.timestamp;
+                for (unsigned k = 0; k < 8u; ++k) r5Sample[k] = st.r5Sample[k];
             }
             if (st.hasReport2) {
                 buttons |= st.buttons;
@@ -449,6 +458,7 @@ static unsigned sample(uint32_t *outPressure, uint64_t *outTime, uint32_t *outBu
     if (gotPressure) {
         gDiag.r5LastRaw = raw;
         gDiag.pressure = pressure;
+        for (unsigned k = 0; k < 8u; ++k) gDiag.r5Sample[k] = r5Sample[k];
         if (pressure > gDiag.pMax) gDiag.pMax = pressure;
         if (bestTs && bestTs != gLastReportTs) {
             if (gLastReportTs && bestTs > gLastReportTs) {
@@ -843,12 +853,12 @@ def patch_hid_probe(device: Path) -> None:
         "            &sheng_pen_hid_static_init && &sheng_pen_hid_allocate &&\n"
         "            PE_parse_boot_argn(\"touch-pen\", &penSvcMode, sizeof(penSvcMode)) &&\n"
         "            (penSvcMode >= 4u && penSvcMode <= 6u)) {\n"
-        "            unsigned penModel = 1u, penPmax = 0u, penTiltScale = 0u, penPscale = 0u;\n"
+        "            unsigned penModel = 1u, penPmax = 8191u, penTiltScale = 2u, penPscale = 1u;\n"
         "            PE_parse_boot_argn(\"touch-pen-model\", &penModel, sizeof(penModel));\n"
         "            PE_parse_boot_argn(\"touch-pen-pmax\", &penPmax, sizeof(penPmax));\n"
         "            PE_parse_boot_argn(\"touch-pen-tilt-scale\", &penTiltScale, sizeof(penTiltScale));\n"
         "            PE_parse_boot_argn(\"touch-pen-pscale\", &penPscale, sizeof(penPscale));\n"
-        "            if (penPmax == 0u) penPmax = (penModel == 2u) ? 8191u : 4095u;\n"
+        "            if (penPmax < 256u || penPmax > 65535u) penPmax = 8191u;\n"
         "            void *penHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);\n"
         "            if (penHandle) {\n"
         "                sheng_pen_hid_static_init();\n"
@@ -904,10 +914,22 @@ def patch_touch_probe(device: Path) -> None:
         "extern \"C\" { volatile uint32_t native_touch_wake_diag[6]; }\n",
         "extern \"C\" { volatile uint32_t native_touch_wake_diag[6]; }\n"
         "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "extern \"C\" {\n"
+        "volatile uint32_t sheng_pen_tip_down = 180u;\n"
+        "volatile uint32_t sheng_pen_tip_up = 80u;\n"
+        "volatile uint32_t sheng_pen_ble_stale_ms = 360u;\n"
+        "volatile uint32_t sheng_pen_tap_slop = 60u;\n"
+        "volatile uint32_t sheng_pen_str_min = 0u;\n"
+        "volatile uint32_t sheng_pen_lift_drop = 0u;\n"
+        "volatile uint32_t sheng_pen_pscale = 1u;\n"
+        "volatile uint32_t sheng_pen_tilt_scale = 2u;\n"
+        "volatile uint32_t sheng_pen_pmax = 8191u;\n"
+        "volatile uint32_t sheng_pen_barrel_btns = 0u;\n"
+        "}\n"
         "namespace {\n"
         "struct PenDiagState {\n"
         "    volatile uint32_t mode, initMode, model, frames1d, decoded, inRange, contact, palmDrop;\n"
-        "    volatile int32_t cmdRc, tipX, tipY, tiltX, tiltY;\n"
+        "    volatile int32_t cmdRc, tipX, tipY, tiltX, tiltY, tipStr, tipStrPeak;\n"
         "} gPenDiag;\n"
         "static inline uint64_t penTicksToNs(uint64_t ticks) {\n"
         "    uint64_t ns = 0;\n"
@@ -925,7 +947,8 @@ def patch_touch_probe(device: Path) -> None:
         "    const uint32_t svcEv = &sheng_pen_hid_event_count ? sheng_pen_hid_event_count() : 0u;\n"
         "    int n = snprintf(buf, cap,\n"
         "        \"mode=%u init=%u m=%u cmd=%d svc=%u ev=%u f1d=%u dec=%u rng=%u tip=%u xy=%d,%d tilt=%d,%d palm=%u \"\n"
-        "        \"ble=%u/%u r5=%u len=%u raw=%u r2=%u r2len=%u key=0x%x p=%u pmax=%u dt=%ums\",\n"
+        "        \"ble=%u/%u r5=%u len=%u raw=%u r2=%u r2len=%u key=0x%x p=%u pmax=%u dt=%ums \"\n"
+        "        \"str=%d/%d r5hex=%02x%02x%02x%02x%02x%02x%02x%02x\",\n"
         "        mode,\n"
         "        __atomic_load_n(&gPenDiag.initMode, __ATOMIC_RELAXED),\n"
         "        __atomic_load_n(&gPenDiag.model, __ATOMIC_RELAXED),\n"
@@ -941,7 +964,11 @@ def patch_touch_probe(device: Path) -> None:
         "        __atomic_load_n(&gPenDiag.tiltY, __ATOMIC_RELAXED),\n"
         "        __atomic_load_n(&gPenDiag.palmDrop, __ATOMIC_RELAXED),\n"
         "        ble.seen, ble.attached, ble.r5Count, ble.r5Len, ble.r5LastRaw,\n"
-        "        ble.r2Count, ble.r2Len, ble.lastKey, ble.pressure, ble.pMax, ble.bleDtMs);\n"
+        "        ble.r2Count, ble.r2Len, ble.lastKey, ble.pressure, ble.pMax, ble.bleDtMs,\n"
+        "        __atomic_load_n(&gPenDiag.tipStr, __ATOMIC_RELAXED),\n"
+        "        __atomic_load_n(&gPenDiag.tipStrPeak, __ATOMIC_RELAXED),\n"
+        "        ble.r5Sample[0], ble.r5Sample[1], ble.r5Sample[2], ble.r5Sample[3],\n"
+        "        ble.r5Sample[4], ble.r5Sample[5], ble.r5Sample[6], ble.r5Sample[7]);\n"
         "    if (n <= 0) { buf[0] = '\\0'; return 0; }\n"
         "    return (size_t)n < cap ? (size_t)n : cap - 1u;\n"
         "}\n"
@@ -1074,8 +1101,18 @@ def patch_touch_probe(device: Path) -> None:
         "                if (!sent && !wasInRange) penStrokeState.inRange = false;\n"
         "            }\n"
         "        };\n"
-        "        const auto releasePen = [&]() {\n"
-        "            const auto out = penStrokeState.releaseRange();\n"
+        "        const auto loadPenStrokeConfig = [&]() -> penStroke::Config {\n"
+        "            penStroke::Config cfg = {};\n"
+        "            cfg.tipDownThresh = __atomic_load_n(&sheng_pen_tip_down, __ATOMIC_RELAXED);\n"
+        "            cfg.tipUpThresh = __atomic_load_n(&sheng_pen_tip_up, __ATOMIC_RELAXED);\n"
+        "            cfg.bleStaleMs = __atomic_load_n(&sheng_pen_ble_stale_ms, __ATOMIC_RELAXED);\n"
+        "            cfg.tapSlopRaw = __atomic_load_n(&sheng_pen_tap_slop, __ATOMIC_RELAXED);\n"
+        "            cfg.tipStrengthMin = __atomic_load_n(&sheng_pen_str_min, __ATOMIC_RELAXED);\n"
+        "            cfg.liftStrengthDropPct = __atomic_load_n(&sheng_pen_lift_drop, __ATOMIC_RELAXED);\n"
+        "            return cfg;\n"
+        "        };\n"
+        "        const auto releasePen = [&](uint64_t nowNs) {\n"
+        "            const auto out = penStrokeState.releaseRange(nowNs);\n"
         "            if (out.action == penStroke::Action::ReleaseRange) {\n"
         "                (void)dispatchPenReport(out.x, out.y, 0u, 0u, 0, 0);\n"
         "                __atomic_store_n(&gPenDiag.inRange, 0u, __ATOMIC_RELAXED);\n"
@@ -1109,7 +1146,7 @@ def patch_touch_probe(device: Path) -> None:
         "        const auto restoreScan = [&](bool reload) {\n"
         "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
         "            if (penMode != 0u) {\n"
-        "                if (penStrokeState.inRange) releasePen();\n"
+        "                if (penStrokeState.inRange) releasePen(penTicksToNs(mach_absolute_time()));\n"
         "                penStream = false;\n"
         "                penPalmCooldown.reset();\n"
         "            }\n"
@@ -1186,7 +1223,8 @@ def patch_touch_probe(device: Path) -> None:
         "                    samplePenBle(bp, bns, bb, bconn);\n"
         "                    const uint64_t afterNs = penTicksToNs(mach_absolute_time());\n"
         "                    lastPenPollNs = afterNs;\n"
-        "                    const auto out = penStrokeState.onTimeoutTick(afterNs, bp, bns, bconn);\n"
+        "                    const penStroke::Config cfg = loadPenStrokeConfig();\n"
+        "                    const auto out = penStrokeState.onTimeoutTick(afterNs, bp, bns, bconn, cfg);\n"
         "                    if (out.action == penStroke::Action::ReleaseRange) {\n"
         "                        penStream = false;\n"
         "                        penPalmCooldown.arm(afterNs);\n"
@@ -1210,7 +1248,7 @@ def patch_touch_probe(device: Path) -> None:
         "            if (lidAction == TouchLidLift) {\n"
         "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
         "                if (penMode != 0u) {\n"
-        "                    if (penStrokeState.inRange) releasePen();\n"
+        "                    if (penStrokeState.inRange) releasePen(penTicksToNs(mach_absolute_time()));\n"
         "                    penStream = false;\n"
         "                }\n"
         "#endif\n"
@@ -1296,12 +1334,17 @@ def patch_touch_probe(device: Path) -> None:
         "                    const uint64_t sampleNs = penTicksToNs(mach_absolute_time());\n"
         "                    shengPen::Point pt = {};\n"
         "                    const bool wasInRange = penStrokeState.inRange;\n"
+        "                    const penStroke::Config cfg = loadPenStrokeConfig();\n"
         "                    if (shengPen::decode(s->frame + NVT_THP_HEADER_LEN, NVT_THP_PAYLOAD_LEN, wasInRange, pt)) {\n"
         "                        __atomic_add_fetch(&gPenDiag.decoded, 1u, __ATOMIC_RELAXED);\n"
-        "                        const auto out = penStrokeState.onFrame(sampleNs, pt.x, pt.y, pt.tiltX, pt.tiltY, bp, bns, bconn);\n"
+        "                        __atomic_store_n(&gPenDiag.tipStr, pt.tipStrength, __ATOMIC_RELAXED);\n"
+        "                        const auto out = penStrokeState.onFrame(sampleNs, pt.x, pt.y, pt.tiltX, pt.tiltY, bp, bns, bconn, pt.tipStrength, cfg);\n"
+        "                        if (penStrokeState.contactPeakStrength > 0) {\n"
+        "                            __atomic_store_n(&gPenDiag.tipStrPeak, penStrokeState.contactPeakStrength, __ATOMIC_RELAXED);\n"
+        "                        }\n"
         "                        emitPenOutput(out, bb, wasInRange);\n"
         "                    } else if (wasInRange) {\n"
-        "                        const auto out = penStrokeState.onMissedFrame(sampleNs, bp, bns, bconn);\n"
+        "                        const auto out = penStrokeState.onMissedFrame(sampleNs, bp, bns, bconn, cfg);\n"
         "                        if (out.action == penStroke::Action::ReleaseRange) penPalmCooldown.arm(sampleNs);\n"
         "                        emitPenOutput(out, bb, wasInRange);\n"
         "                    }\n"
@@ -1309,7 +1352,7 @@ def patch_touch_probe(device: Path) -> None:
         "                }\n"
         "                if (penMode != 0u && penStream) {\n"
         "                    const uint64_t exitNs = penTicksToNs(mach_absolute_time());\n"
-        "                    if (penStrokeState.inRange) releasePen();\n"
+        "                    if (penStrokeState.inRange) releasePen(exitNs);\n"
         "                    penStream = false;\n"
         "                    penPalmCooldown.arm(exitNs);\n"
         "                }\n"
@@ -1361,8 +1404,18 @@ def patch_boot_diag(device: Path) -> None:
         bde,
         "extern volatile uint32_t native_touch_wake_diag[6] __attribute__((weak_import));\n",
         "extern volatile uint32_t native_touch_wake_diag[6] __attribute__((weak_import));\n"
-        "extern size_t sheng_pen_diag_format(char *buf, size_t cap) __attribute__((weak_import));\n",
-        "BootDiagExport.c declare sheng_pen_diag_format",
+        "extern size_t sheng_pen_diag_format(char *buf, size_t cap) __attribute__((weak_import));\n"
+        "extern volatile uint32_t sheng_pen_tip_down __attribute__((weak_import));\n"
+        "extern volatile uint32_t sheng_pen_tip_up __attribute__((weak_import));\n"
+        "extern volatile uint32_t sheng_pen_ble_stale_ms __attribute__((weak_import));\n"
+        "extern volatile uint32_t sheng_pen_tap_slop __attribute__((weak_import));\n"
+        "extern volatile uint32_t sheng_pen_str_min __attribute__((weak_import));\n"
+        "extern volatile uint32_t sheng_pen_lift_drop __attribute__((weak_import));\n"
+        "extern volatile uint32_t sheng_pen_pscale __attribute__((weak_import));\n"
+        "extern volatile uint32_t sheng_pen_tilt_scale __attribute__((weak_import));\n"
+        "extern volatile uint32_t sheng_pen_pmax __attribute__((weak_import));\n"
+        "extern volatile uint32_t sheng_pen_barrel_btns __attribute__((weak_import));\n",
+        "BootDiagExport.c declare sheng_pen_diag_format & pen tuning globals",
     )
 
     replace_once(
@@ -1374,7 +1427,7 @@ def patch_boot_diag(device: Path) -> None:
         "           &native_touch_error ? native_touch_error : 0, i0, i1, i2, w0, w1, w2, w3, w4, w5);\n"
         "  }\n"
         "  if (&sheng_pen_diag_format) {\n"
-        "    char prow[256];\n"
+        "    char prow[320];\n"
         "    prow[0] = '\\0';\n"
         "    if (sheng_pen_diag_format(prow, sizeof prow) && prow[0]) {\n"
         "      static const char f_pen[] BL_DC_STR = \"[pen] %s\\n\";\n"
@@ -1382,6 +1435,59 @@ def patch_boot_diag(device: Path) -> None:
         "    }\n"
         "  }\n",
         "BootDiagExport.c append [pen] row to kern.unixnu_disp_diag",
+    )
+
+    replace_once(
+        bde,
+        "static const char d_led_mode[] BDE_DC = \"Front privacy green LED mode (0=auto, 1=off, 2=on)\";\n"
+        "SYSCTL_PROC(_kern, OID_AUTO, unixnu_led_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_led_mode, \"I\",\n"
+        "            d_led_mode);\n",
+        "static const char d_led_mode[] BDE_DC = \"Front privacy green LED mode (0=auto, 1=off, 2=on)\";\n"
+        "SYSCTL_PROC(_kern, OID_AUTO, unixnu_led_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_led_mode, \"I\",\n"
+        "            d_led_mode);\n"
+        "\n"
+        "static int unixnu_pen_sysctl_u32(struct sysctl_oid *oidp, struct sysctl_req *req,\n"
+        "                                 volatile uint32_t *var, uint32_t minv, uint32_t maxv) {\n"
+        "  if (!var) return ENOTSUP;\n"
+        "  const int auth = unixnu_require_root(req);\n"
+        "  if (auth) return auth;\n"
+        "  int value = (int)__atomic_load_n(var, __ATOMIC_ACQUIRE);\n"
+        "  const int error = sysctl_handle_int(oidp, &value, 0, req);\n"
+        "  if (error || !req->newptr) return error;\n"
+        "  if (value < (int)minv || value > (int)maxv) return EINVAL;\n"
+        "  __atomic_store_n(var, (uint32_t)value, __ATOMIC_RELEASE);\n"
+        "  return 0;\n"
+        "}\n"
+        "#define UNIXNU_PEN_SYSCTL(oidname, var, minv, maxv, desc) \\\n"
+        "  static int oidname SYSCTL_HANDLER_ARGS { \\\n"
+        "    (void)arg1; (void)arg2; \\\n"
+        "    return unixnu_pen_sysctl_u32(oidp, req, &var, minv, maxv); \\\n"
+        "  } \\\n"
+        "  static const char d_##oidname[] BDE_DC = desc; \\\n"
+        "  SYSCTL_PROC(_kern, OID_AUTO, oidname, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, \\\n"
+        "              NULL, 0, oidname, \"I\", d_##oidname)\n"
+        "UNIXNU_PEN_SYSCTL(unixnu_pen_tip_down, sheng_pen_tip_down, 0u, 4095u,\n"
+        "                  \"Stylus BLE tip-down threshold (0..4095)\");\n"
+        "UNIXNU_PEN_SYSCTL(unixnu_pen_tip_up, sheng_pen_tip_up, 0u, 4095u,\n"
+        "                  \"Stylus BLE tip-up release hysteresis (0..4095)\");\n"
+        "UNIXNU_PEN_SYSCTL(unixnu_pen_ble_stale_ms, sheng_pen_ble_stale_ms, 40u, 1000u,\n"
+        "                  \"Stylus held-contact BLE stale timeout ms (40..1000)\");\n"
+        "UNIXNU_PEN_SYSCTL(unixnu_pen_tap_slop, sheng_pen_tap_slop, 0u, 200u,\n"
+        "                  \"Stylus click-anchor deadzone in 0.1-px units (0..200)\");\n"
+        "UNIXNU_PEN_SYSCTL(unixnu_pen_str_min, sheng_pen_str_min, 0u, 10000u,\n"
+        "                  \"Stylus capacitive tipStrength contact floor (0=off, 0..10000)\");\n"
+        "UNIXNU_PEN_SYSCTL(unixnu_pen_lift_drop, sheng_pen_lift_drop, 0u, 90u,\n"
+        "                  \"Stylus 2-frame fast-lift strength drop pct (0=off, 0..90)\");\n"
+        "UNIXNU_PEN_SYSCTL(unixnu_pen_pscale, sheng_pen_pscale, 0u, 1u,\n"
+        "                  \"Stylus pressure scale mode (0=0..1 fixed, 1=0..65535 u16)\");\n"
+        "UNIXNU_PEN_SYSCTL(unixnu_pen_tilt_scale, sheng_pen_tilt_scale, 0u, 2u,\n"
+        "                  \"Stylus tilt scale mode (0=norm, 1=deg, 2=s16)\");\n"
+        "UNIXNU_PEN_SYSCTL(unixnu_pen_pmax, sheng_pen_pmax, 256u, 65535u,\n"
+        "                  \"Stylus full-scale BLE pressure max (256..65535)\");\n"
+        "UNIXNU_PEN_SYSCTL(unixnu_pen_barrel_btns, sheng_pen_barrel_btns, 0u, 1u,\n"
+        "                  \"Stylus digitizer barrel button bits (0=off, 1=on)\");\n"
+        "#undef UNIXNU_PEN_SYSCTL\n",
+        "BootDiagExport.c register 10 runtime unixnu_pen_* tuning sysctls",
     )
 
 

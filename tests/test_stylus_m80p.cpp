@@ -68,6 +68,8 @@ static void test_touch_pen_decode_and_tilt() {
     // y is mirrored: shortMax - shortAxis = 20319 - 10560 = 9759
     assert(pt.y >= 9680 && pt.y <= 9840);
     assert(pt.tiltX == 0 && pt.tiltY == 0);
+    // Symmetric 3-tap energy: 400 + 1200 + 400 = 2000 on both axes -> tipStrength == 2000.
+    assert(pt.tipStrength == 2000);
 
     // Add ring shifted +1 long node (+500 in 0.1px -> +15 deg) and -2 short nodes (dy = 10560 - 9560 = +1000 -> ~59 deg)
     put_plane_short(p2, 17, 4, 300);
@@ -257,11 +259,19 @@ static void test_sheng_pen_hid_core() {
     assert(sheng_pen_scale_tilt_s16(70) == 25485);
     assert(sheng_pen_scale_tilt_s16(90) == 25485); // clamped to 70 deg
 
-    // Button mask & event mask helpers
+    // Button mask & event mask helpers (including barrel-button isolation)
     assert(sheng_pen_hid_button_mask(0x01u, 0) == 0u);
     assert(sheng_pen_hid_button_mask(0x03u, 1) == 1u);
     assert(sheng_pen_hid_button_mask(0x07u, 1) == 3u); // tip + lower barrel
     assert(sheng_pen_hid_button_mask(0x0du, 0) == 6u); // lower + upper barrel while hovering
+    assert(sheng_pen_hid_button_mask_ex(0x0fu, 1, 0u) == 1u); // barrelBtns=0 keeps tip, suppresses barrels
+    assert(sheng_pen_hid_button_mask_ex(0x0du, 0, 0u) == 0u); // barrelBtns=0 suppresses hover barrels
+    assert(sheng_pen_hid_button_mask_ex(0x0fu, 1, 1u) == 7u); // barrelBtns=1 passes tip + both barrels
+    // Full-scale pmax=8191 u16 pressure & s16 tilt scaling
+    assert(sheng_pen_scale_pressure_u16(0u, 8191u) == 0u);
+    assert(sheng_pen_scale_pressure_u16(8191u, 8191u) == 65535u);
+    uint32_t half8191 = sheng_pen_scale_pressure_u16(4096u, 8191u);
+    assert(half8191 >= 32768u && half8191 <= 32784u);
     uint32_t em = sheng_pen_hid_event_mask(1, 0, 1, 0, 1, 1);
     assert(em == (SHENG_HID_DIG_EVENT_RANGE | SHENG_HID_DIG_EVENT_TOUCH |
                   SHENG_HID_DIG_EVENT_POSITION | SHENG_HID_DIG_EVENT_ATTRIBUTE));
@@ -353,6 +363,95 @@ static void test_pen_stroke_state_machine() {
     assert(o.action == penStroke::Action::ReleaseRange && !st.inRange);
 
     printf("[PASS] test_pen_stroke_state_machine\n");
+}
+
+static void test_pen_stroke_phase18_feel() {
+    penStroke::StrokeState st = {};
+    penStroke::Config cfg = {};
+    constexpr uint64_t ms = 1000000ull;
+
+    // 1. Default hysteresis (180 down / 80 up) rejects M80p 0g hover noise 1..179.
+    auto o = st.onFrame(100 * ms, 10000, 8000, 0, 0, 164, 98 * ms, true, 1200, cfg);
+    assert(o.action == penStroke::Action::Emit && o.inRange && !o.tipDown && o.pressure == 0);
+    o = st.onFrame(104 * ms, 10010, 8005, 0, 0, 179, 102 * ms, true, 1200, cfg);
+    assert(!o.tipDown && o.pressure == 0);
+    // Crosses >= 180 -> starts contact cleanly.
+    o = st.onFrame(108 * ms, 10020, 8010, 0, 0, 180, 106 * ms, true, 1800, cfg);
+    assert(o.tipDown && o.pressure == 180 && st.dragLatched);
+    // Drops to 80 (still >= tipUpThresh) -> stays down.
+    o = st.onFrame(112 * ms, 10025, 8012, 0, 0, 80, 110 * ms, true, 1800, cfg);
+    assert(o.tipDown && o.pressure == 80);
+    // Drops to 79 (< tipUpThresh) -> releases cleanly at exact anchor (10020, 8010)!
+    o = st.onFrame(116 * ms, 10050, 8030, 0, 0, 79, 114 * ms, true, 900, cfg);
+    assert(!o.tipDown && o.lifting && o.pressure == 0);
+    assert(o.x == 10020 && o.y == 8010);
+
+    // 2. releaseRange(nowNs) stamps liftNs so re-entering hover NEVER resurrects stale positive BLE!
+    st.resetAll();
+    o = st.onFrame(200 * ms, 12000, 9000, 0, 0, 1200, 198 * ms, true, 2000, cfg);
+    assert(o.tipDown && st.inRange);
+    auto rel = st.releaseRange(210 * ms);
+    assert(rel.action == penStroke::Action::ReleaseRange && rel.lifting && !st.inRange);
+    assert(st.liftNs >= 210 * ms);
+    // Re-enter hover 20 ms later with STILL-cached BLE packet (bleTsNs=198ms, raw=1200): must stay hover!
+    o = st.onFrame(230 * ms, 12500, 9500, 0, 0, 1200, 198 * ms, true, 1000, cfg);
+    assert(o.inRange && !o.tipDown && o.pressure == 0);
+    // A strictly newer BLE packet (bleTsNs=235ms, raw=500) starts a new stroke normally.
+    o = st.onFrame(240 * ms, 12500, 9500, 0, 0, 500, 235 * ms, true, 2000, cfg);
+    assert(o.inRange && o.tipDown && o.pressure == 500);
+
+    // 3. 315 ms BLE reporting gap does NOT split a continuous stroke under default bleStaleMs=360,
+    //    even after fast-cadence BLE updates (< 60 ms x3) previously shrank BleCadence to 240 ms.
+    st.resetAll();
+    st.onFrame(1000 * ms, 10000, 10000, 0, 0, 1500, 998 * ms, true, 2000, cfg);
+    st.onFrame(1020 * ms, 10100, 10000, 0, 0, 1600, 1018 * ms, true, 2000, cfg);
+    st.onFrame(1040 * ms, 10200, 10000, 0, 0, 1700, 1038 * ms, true, 2000, cfg);
+    st.onFrame(1060 * ms, 10300, 10000, 0, 0, 1800, 1058 * ms, true, 2000, cfg);
+    assert(st.cadence.maxAgeNs == penStroke::pressureFastMaxAgeNs);
+    // 315 ms after 1058 ms -> 1373 ms (< 360 ms stale limit): must stay tipDown!
+    o = st.onFrame(1373 * ms, 10800, 10000, 0, 0, 1800, 1058 * ms, true, 2000, cfg);
+    assert(o.tipDown && o.pressure == 1800);
+    // 365 ms after 1058 ms -> 1423 ms (>= 360 ms stale limit): lifts cleanly!
+    o = st.onFrame(1423 * ms, 10900, 10000, 0, 0, 1800, 1058 * ms, true, 2000, cfg);
+    assert(!o.tipDown && o.lifting && o.x == 10800 && o.y == 10000);
+
+    // 4. Click-anchor / tap-slop stabilizer (tapSlopRaw=60 = 3.0 pt):
+    //    micro-jitter < 60 raw holds exact anchor; lift emits 0.0 pt drift; >= 60 unlatches smoothly.
+    st.resetAll();
+    o = st.onFrame(2000 * ms, 15000, 10000, 0, 0, 900, 1998 * ms, true, 2000, cfg);
+    assert(o.tipDown && o.x == 15000 && o.y == 10000 && st.dragLatched);
+    // Move (40, 40) -> dist = 56.6 < 60 -> stays anchored at (15000, 10000)!
+    o = st.onFrame(2010 * ms, 15040, 10040, 0, 0, 950, 2008 * ms, true, 2000, cfg);
+    assert(o.tipDown && o.x == 15000 && o.y == 10000 && st.dragLatched);
+    // Move (60, 0) -> dist = 60 >= 60 -> unlatches immediately to live (15060, 10000)!
+    o = st.onFrame(2020 * ms, 15060, 10000, 0, 0, 950, 2018 * ms, true, 2000, cfg);
+    assert(o.tipDown && o.x == 15060 && o.y == 10000 && !st.dragLatched);
+    // Subsequent lift emits lastContact (15060, 10000).
+    o = st.onFrame(2030 * ms, 15200, 10200, 0, 0, 0, 2028 * ms, true, 500, cfg);
+    assert(!o.tipDown && o.lifting && o.x == 15060 && o.y == 10000);
+
+    // 5. Optional 240 Hz capacitive tipStrengthMin onset gate & 2-frame liftStrengthDropPct fast-lift.
+    st.resetAll();
+    penStroke::Config capCfg = cfg;
+    capCfg.tipStrengthMin = 1500u;
+    capCfg.liftStrengthDropPct = 50u;
+    // Hovering with BLE=500 but weak capacitive strength 1100 (< 1500) -> onset blocked!
+    o = st.onFrame(3000 * ms, 10000, 10000, 0, 0, 500, 2998 * ms, true, 1100, capCfg);
+    assert(!o.tipDown && o.pressure == 0);
+    // Real touch with strength 2400 (>= 1500) -> starts contact, peak=2400.
+    o = st.onFrame(3004 * ms, 10000, 10000, 0, 0, 500, 3002 * ms, true, 2400, capCfg);
+    assert(o.tipDown && st.contactPeakStrength == 2400);
+    // Single weak frame (1000 < 50% of 2400 = 1200) -> streak=1, does NOT lift yet (noise immunity).
+    o = st.onFrame(3008 * ms, 10010, 10000, 0, 0, 500, 3002 * ms, true, 1000, capCfg);
+    assert(o.tipDown && st.lowStrengthStreak == 1u);
+    // Second consecutive weak frame (900 < 1200) while BLE STILL stale-positive -> immediate fast-lift!
+    o = st.onFrame(3012 * ms, 10020, 10000, 0, 0, 500, 3002 * ms, true, 900, capCfg);
+    assert(!o.tipDown && o.lifting && o.x == 10000 && o.y == 10000);
+    // Next frame 4 ms later with SAME stale BLE packet (3002 ms) stays lifted due to liftNs barrier!
+    o = st.onFrame(3016 * ms, 10030, 10000, 0, 0, 500, 3002 * ms, true, 2400, capCfg);
+    assert(!o.tipDown && o.pressure == 0);
+
+    printf("[PASS] test_pen_stroke_phase18_feel\n");
 }
 
 static void make_glink_reply(uint8_t out[24], uint32_t prop, uint32_t val, int32_t result) {
@@ -533,8 +632,9 @@ int main() {
     test_pen_ble_report2();
     test_sheng_pen_hid_core();
     test_pen_stroke_state_machine();
+    test_pen_stroke_phase18_feel();
     test_sheng_pen_power();
     test_pen_hid_descriptor();
-    printf("ALL STYLUS M80P HOST TESTS PASSED (8/8)\n");
+    printf("ALL STYLUS M80P HOST TESTS PASSED (9/9)\n");
     return 0;
 }

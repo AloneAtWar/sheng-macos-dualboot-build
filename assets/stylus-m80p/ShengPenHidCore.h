@@ -122,14 +122,21 @@ static inline int16_t sheng_pen_scale_tilt_s16(int deg)
     return (int16_t)v;
 }
 
-static inline uint32_t sheng_pen_hid_button_mask(unsigned flags, int tip_contact)
+static inline uint32_t sheng_pen_hid_button_mask_ex(unsigned flags, int tip_contact, unsigned barrel_enable)
 {
     // flags bit0 = inRange, bit1 = tip, bit2 = lower barrel (0x4E), bit3 = upper barrel (0x4B)
     uint32_t mask = 0u;
     if (tip_contact) mask |= 1u;         // bit 0: Primary / Tip (leftMouseDown)
-    if (flags & 4u)  mask |= 2u;         // bit 1: Barrel Switch (right/secondary)
-    if (flags & 8u)  mask |= 4u;         // bit 2: Secondary Barrel Switch
+    if (barrel_enable) {
+        if (flags & 4u) mask |= 2u;      // bit 1: Barrel Switch (right/secondary)
+        if (flags & 8u) mask |= 4u;      // bit 2: Secondary Barrel Switch
+    }
     return mask;
+}
+
+static inline uint32_t sheng_pen_hid_button_mask(unsigned flags, int tip_contact)
+{
+    return sheng_pen_hid_button_mask_ex(flags, tip_contact, 1u);
 }
 
 static inline uint32_t sheng_pen_hid_event_mask(int in_range, int prev_in_range,
