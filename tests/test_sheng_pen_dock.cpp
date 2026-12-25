@@ -443,15 +443,24 @@ static void test_settings_config_presets_and_sanitize() {
     sheng_pen_config_apply_preset(&cfg, SHENG_PRESET_DEFAULT);
     assert(sheng_pen_config_needs_event_tap(&cfg) == 0);
 
-    // Sanitization of out-of-range & NaN values
-    cfg.scrollMode = (ShengPenScrollMode)99;
-    cfg.lowerKeyAction = (ShengPenButtonAction)-5;
-    cfg.upperKeyAction = (ShengPenButtonAction)999;
+    // Sanitization of out-of-range raw integers & NaN/out-of-bounds float values
+    assert(sheng_pen_sanitize_scroll_mode(-1) == SHENG_SCROLL_OFF);
+    assert(sheng_pen_sanitize_scroll_mode(99) == SHENG_SCROLL_OFF);
+    assert(sheng_pen_sanitize_action(-5) == SHENG_BTN_NATIVE);
+    assert(sheng_pen_sanitize_action(999) == SHENG_BTN_NATIVE);
+    assert(sheng_pen_sanitize_action((int)SHENG_BTN_DISABLED) == SHENG_BTN_DISABLED);
+
+    cfg.scrollMode = sheng_pen_sanitize_scroll_mode(99);
+    cfg.lowerKeyAction = sheng_pen_sanitize_action(-5);
+    cfg.upperKeyAction = sheng_pen_sanitize_action(999);
     cfg.focusKeyAction = SHENG_BTN_DISABLED;
+    cfg.naturalScroll = 7u;
+    cfg.inertiaEnabled = 3u;
     cfg.scrollSensitivity = NAN;
     cfg.dragThresholdPx = 42.0;
     sheng_pen_config_sanitize(&cfg);
     assert(cfg.scrollMode == SHENG_SCROLL_OFF);
+    assert(cfg.naturalScroll == 1u && cfg.inertiaEnabled == 1u);
     assert(cfg.lowerKeyAction == SHENG_BTN_NATIVE);
     assert(cfg.upperKeyAction == SHENG_BTN_NATIVE);
     assert(cfg.focusKeyAction == SHENG_BTN_DISABLED);
