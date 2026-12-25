@@ -12,9 +12,9 @@
 #import <AppKit/AppKit.h>
 #import <CoreBluetooth/CoreBluetooth.h>
 #import <Foundation/Foundation.h>
-#import <IOBluetooth/IOBluetooth.h>
 #import <IOKit/IOKitLib.h>
 #import <UserNotifications/UserNotifications.h>
+#import <errno.h>
 #import <fcntl.h>
 #import <objc/message.h>
 #import <signal.h>
@@ -189,19 +189,24 @@ static void populateBleHidTelemetry(ShengPenDockSnapshot *snap) {
             BOOL fallbackName = (!exactId && tr && [tr isEqualToString:@"Bluetooth Low Energy"] && prod &&
                                  [prod rangeOfString:@"Focus Pen" options:NSCaseInsensitiveSearch].location != NSNotFound);
             if (exactId || fallbackName) {
-                snap->bleConnected = 1u;
-                snap->bleVid = vid;
-                snap->blePid = pid;
-                snap->bleBattery = readBatteryPercentForEntry(svc, dict);
-                if (prod) strlcpy(snap->bleProduct, prod.UTF8String, sizeof(snap->bleProduct));
-                if (tr) strlcpy(snap->bleTransport, tr.UTF8String, sizeof(snap->bleTransport));
-                id ser = dict[@"SerialNumber"];
-                if ([ser isKindOfClass:[NSString class]]) {
-                    strlcpy(snap->bleSerial, [(NSString *)ser UTF8String], sizeof(snap->bleSerial));
+                if (!snap->bleConnected) {
+                    snap->bleConnected = 1u;
+                    snap->bleVid = vid;
+                    snap->blePid = pid;
+                    if (prod) strlcpy(snap->bleProduct, prod.UTF8String, sizeof(snap->bleProduct));
+                    if (tr) strlcpy(snap->bleTransport, tr.UTF8String, sizeof(snap->bleTransport));
+                    id ser = dict[@"SerialNumber"];
+                    if ([ser isKindOfClass:[NSString class]]) {
+                        strlcpy(snap->bleSerial, [(NSString *)ser UTF8String], sizeof(snap->bleSerial));
+                    }
                 }
-                CFRelease(props);
-                IOObjectRelease(svc);
-                break;
+                int32_t batt = readBatteryPercentForEntry(svc, dict);
+                if (batt >= 0) {
+                    snap->bleBattery = batt;
+                    CFRelease(props);
+                    IOObjectRelease(svc);
+                    break;
+                }
             }
             CFRelease(props);
         }
@@ -211,17 +216,32 @@ static void populateBleHidTelemetry(ShengPenDockSnapshot *snap) {
 }
 
 static void populateKernelDiag(ShengPenDockSnapshot *snap) {
+    static const size_t kMaxDiagBytes = 131072u;
     size_t len = 0;
-    if (sysctlbyname("kern.unixnu_disp_diag", NULL, &len, NULL, 0) != 0 || len == 0 || len > 65536u) {
+    if (sysctlbyname("kern.unixnu_disp_diag", NULL, &len, NULL, 0) != 0 || len == 0 || len > kMaxDiagBytes) {
         return;
     }
-    char *buf = (char *)calloc(1u, len + 1u);
-    if (!buf) return;
-    if (sysctlbyname("kern.unixnu_disp_diag", buf, &len, NULL, 0) == 0) {
-        buf[len] = '\0';
-        sheng_pen_dock_parse_kernel_diag(buf, &snap->diag);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        size_t pad = (attempt == 0) ? 4096u : 8192u;
+        size_t cap = (len + pad <= kMaxDiagBytes) ? (len + pad) : kMaxDiagBytes;
+        char *buf = (char *)calloc(1u, cap + 1u);
+        if (!buf) return;
+        size_t actual = cap;
+        int rc = sysctlbyname("kern.unixnu_disp_diag", buf, &actual, NULL, 0);
+        if (rc == 0) {
+            if (actual > cap) actual = cap;
+            buf[actual] = '\0';
+            sheng_pen_dock_parse_kernel_diag(buf, &snap->diag);
+            free(buf);
+            return;
+        }
+        int err = errno;
+        free(buf);
+        if (err != ENOMEM) return;
+        if (sysctlbyname("kern.unixnu_disp_diag", NULL, &len, NULL, 0) != 0 || len == 0 || len > kMaxDiagBytes) {
+            return;
+        }
     }
-    free(buf);
 }
 
 static ShengPenDockSnapshot captureSnapshot(BOOL btOn, BOOL pairing) {
@@ -309,27 +329,14 @@ static BOOL isLaunchAgentEnabled(void) {
     return [[NSFileManager defaultManager] fileExistsAtPath:launchAgentPlistPath()];
 }
 
-static void runLaunchctlQuiet(NSArray<NSString *> *args) {
-    @try {
-        NSTask *task = [[NSTask alloc] init];
-        task.executableURL = [NSURL fileURLWithPath:@"/bin/launchctl"];
-        task.arguments = args;
-        task.standardOutput = [NSPipe pipe];
-        task.standardError = [NSPipe pipe];
-        [task launchAndReturnError:nil];
-        [task waitUntilExit];
-    } @catch (NSException *ex) {
-        (void)ex;
-    }
-}
-
 static BOOL setLaunchAgentEnabled(BOOL enable) {
     NSString *plistPath = launchAgentPlistPath();
-    NSString *domain = [NSString stringWithFormat:@"gui/%u", (unsigned)getuid()];
-    NSString *service = [NSString stringWithFormat:@"%@/%@", domain, kLaunchAgentLabel];
 
+    // For a RunAtLoad=YES, KeepAlive=NO user LaunchAgent in ~/Library/LaunchAgents/,
+    // never synchronously call launchctl bootout/bootstrap on our own running process:
+    // bootout would SIGTERM the running Menu Bar app and deadlock the main thread, and
+    // bootstrap would immediately spawn a redundant duplicate instance.
     if (!enable) {
-        runLaunchctlQuiet(@[@"bootout", service]);
         [[NSFileManager defaultManager] removeItemAtPath:plistPath error:nil];
         return !isLaunchAgentEnabled();
     }
@@ -368,10 +375,6 @@ static BOOL setLaunchAgentEnabled(BOOL enable) {
         unlink(tmpPath.fileSystemRepresentation);
         return NO;
     }
-
-    // Best-effort registration with launchd for current GUI session
-    runLaunchctlQuiet(@[@"bootout", service]);
-    runLaunchctlQuiet(@[@"bootstrap", domain, plistPath]);
     return YES;
 }
 
@@ -462,6 +465,16 @@ static NSImage *makeStylusStatusIcon(ShengPenUiStatus status) {
     }];
     [img setTemplate:YES];
     return img;
+}
+
+static NSImage *cachedStylusStatusIcon(ShengPenUiStatus status) {
+    static NSImage *sIconCache[6] = { nil, nil, nil, nil, nil, nil };
+    unsigned idx = (unsigned)status;
+    if (idx >= 6u) idx = (unsigned)SHENG_PEN_UI_DISCONNECTED;
+    if (!sIconCache[idx]) {
+        sIconCache[idx] = makeStylusStatusIcon((ShengPenUiStatus)idx);
+    }
+    return sIconCache[idx];
 }
 
 // ============================================================================
@@ -612,12 +625,18 @@ static NSImage *makeStylusStatusIcon(ShengPenUiStatus status) {
     BOOL wasActive = self.pairingActive;
     self.pairingActive = NO;
     if (wasActive) {
-        if ([self.delegate respondsToSelector:@selector(blePairingDidFinish:message:)]) {
-            [self.delegate blePairingDidFinish:succeeded message:msg];
-        }
-        if ([self.delegate respondsToSelector:@selector(blePairingStateDidChange:pairing:)]) {
-            [self.delegate blePairingStateDidChange:self.isPoweredOn pairing:NO];
-        }
+        __weak ShengPenBleManager *weakSelf = self;
+        NSString *msgCopy = [msg copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ShengPenBleManager *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            id<ShengPenBlePairDelegate> del = strongSelf.delegate;
+            if ([del respondsToSelector:@selector(blePairingDidFinish:message:)]) {
+                [del blePairingDidFinish:succeeded message:msgCopy];
+            } else if ([del respondsToSelector:@selector(blePairingStateDidChange:pairing:)]) {
+                [del blePairingStateDidChange:strongSelf.isPoweredOn pairing:NO];
+            }
+        });
     }
 }
 
@@ -634,9 +653,6 @@ static NSImage *makeStylusStatusIcon(ShengPenUiStatus status) {
 
     self.pairingActive = YES;
     self.activePeripheral = nil;
-    if ([self.delegate respondsToSelector:@selector(blePairingStateDidChange:pairing:)]) {
-        [self.delegate blePairingStateDidChange:YES pairing:YES];
-    }
 
     [self cancelTimeout];
     if (timeoutSec > 0.0) {
@@ -647,6 +663,7 @@ static NSImage *makeStylusStatusIcon(ShengPenUiStatus status) {
             (void)t;
             [weakSelf finishPairing:NO message:@"timed out waiting for Focus Pen"];
         }];
+        [[NSRunLoop mainRunLoop] addTimer:self.pairTimeoutTimer forMode:NSRunLoopCommonModes];
     }
 
     if (!self.scanning) {
@@ -658,6 +675,16 @@ static NSImage *makeStylusStatusIcon(ShengPenUiStatus status) {
         [self.central scanForPeripheralsWithServices:nil
                                              options:@{CBCentralManagerScanOptionAllowDuplicatesKey: @YES}];
     }
+
+    __weak ShengPenBleManager *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ShengPenBleManager *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        id<ShengPenBlePairDelegate> del = strongSelf.delegate;
+        if ([del respondsToSelector:@selector(blePairingStateDidChange:pairing:)]) {
+            [del blePairingStateDidChange:strongSelf.isPoweredOn pairing:strongSelf.pairingActive];
+        }
+    });
 }
 
 - (void)notifyHidAttached {
@@ -672,11 +699,17 @@ static NSImage *makeStylusStatusIcon(ShengPenUiStatus status) {
     [self logLine:[NSString stringWithFormat:@"dock-pair: CoreBluetooth state=%ld", (long)central.state]];
     if (central.state != CBManagerStatePoweredOn && self.pairingActive) {
         [self finishPairing:NO message:@"Bluetooth turned off"];
+        return;
     }
-    if ([self.delegate respondsToSelector:@selector(blePairingStateDidChange:pairing:)]) {
-        [self.delegate blePairingStateDidChange:(central.state == CBManagerStatePoweredOn)
-                                        pairing:self.pairingActive];
-    }
+    __weak ShengPenBleManager *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ShengPenBleManager *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        id<ShengPenBlePairDelegate> del = strongSelf.delegate;
+        if ([del respondsToSelector:@selector(blePairingStateDidChange:pairing:)]) {
+            [del blePairingStateDidChange:strongSelf.isPoweredOn pairing:strongSelf.pairingActive];
+        }
+    });
 }
 
 - (void)centralManager:(CBCentralManager *)central
@@ -773,7 +806,10 @@ static NSImage *makeStylusStatusIcon(ShengPenUiStatus status) {
 // Safe UserNotifications Wrapper (never crashes outside .app bundle)
 // ============================================================================
 
+static BOOL gNotificationsUnavailable = NO;
+
 static BOOL hasValidAppBundleForNotifications(void) {
+    if (gNotificationsUnavailable) return NO;
     NSString *bid = NSBundle.mainBundle.bundleIdentifier;
     return (bid != nil && bid.length > 0 && [NSBundle.mainBundle.bundlePath hasSuffix:@".app"]);
 }
@@ -781,12 +817,17 @@ static BOOL hasValidAppBundleForNotifications(void) {
 static void requestNotificationPermissionIfBundled(void) {
     if (!hasValidAppBundleForNotifications()) return;
     if (@available(macOS 10.14, *)) {
-        UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
-        [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
-                              completionHandler:^(BOOL granted, NSError *error) {
-            (void)granted;
-            (void)error;
-        }];
+        @try {
+            UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+            [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
+                                  completionHandler:^(BOOL granted, NSError *error) {
+                (void)granted;
+                (void)error;
+            }];
+        } @catch (NSException *ex) {
+            (void)ex;
+            gNotificationsUnavailable = YES;
+        }
     }
 }
 
@@ -794,20 +835,25 @@ static void postLocalNotificationIfEnabled(NSString *identifier, NSString *title
     if (![[NSUserDefaults standardUserDefaults] boolForKey:kPrefEnableNotifications]) return;
     if (!hasValidAppBundleForNotifications()) return;
     if (@available(macOS 10.14, *)) {
-        UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
-        [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
-            if (settings.authorizationStatus != UNAuthorizationStatusAuthorized &&
-                settings.authorizationStatus != UNAuthorizationStatusProvisional) {
-                return;
-            }
-            UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
-            content.title = title;
-            content.body = body;
-            UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:identifier
-                                                                              content:content
-                                                                              trigger:nil];
-            [center addNotificationRequest:req withCompletionHandler:nil];
-        }];
+        @try {
+            UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+            [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+                if (settings.authorizationStatus != UNAuthorizationStatusAuthorized &&
+                    settings.authorizationStatus != UNAuthorizationStatusProvisional) {
+                    return;
+                }
+                UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
+                content.title = title;
+                content.body = body;
+                UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:identifier
+                                                                                  content:content
+                                                                                  trigger:nil];
+                [center addNotificationRequest:req withCompletionHandler:nil];
+            }];
+        } @catch (NSException *ex) {
+            (void)ex;
+            gNotificationsUnavailable = YES;
+        }
     }
 }
 
@@ -834,6 +880,8 @@ static void postLocalNotificationIfEnabled(NSString *identifier, NSString *title
 @property (nonatomic, assign) ShengPenDockStateMachine sm;
 @property (nonatomic, assign) ShengPenDockSnapshot lastSnap;
 @property (nonatomic, assign) ShengPenDockViewState lastView;
+@property (nonatomic, assign) BOOL inRefresh;
+@property (nonatomic, assign) BOOL refreshPending;
 @property (nonatomic, strong) dispatch_source_t sigIntSrc;
 @property (nonatomic, strong) dispatch_source_t sigTermSrc;
 @end
@@ -892,7 +940,7 @@ static void postLocalNotificationIfEnabled(NSString *identifier, NSString *title
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     if (self.statusItem.button) {
         self.statusItem.button.imagePosition = NSImageLeft;
-        self.statusItem.button.image = makeStylusStatusIcon(SHENG_PEN_UI_DISCONNECTED);
+        self.statusItem.button.image = cachedStylusStatusIcon(SHENG_PEN_UI_DISCONNECTED);
         self.statusItem.button.toolTip = @"小米焦点触控笔（M80p）";
     }
 
@@ -1005,6 +1053,11 @@ static void postLocalNotificationIfEnabled(NSString *identifier, NSString *title
 }
 
 - (void)refreshNow {
+    if (self.inRefresh) {
+        self.refreshPending = YES;
+        return;
+    }
+    self.inRefresh = YES;
     @autoreleasepool {
         ShengPenDockSnapshot snap = captureSnapshot(self.ble.isPoweredOn, self.ble.pairingActive);
         if (snap.bleConnected && self.ble.pairingActive) {
@@ -1017,20 +1070,32 @@ static void postLocalNotificationIfEnabled(NSString *identifier, NSString *title
         int triggerAutoPair = 0;
         sheng_pen_dock_step(&_sm, &snap, &view, &notifyMask, &triggerAutoPair);
 
-        self.lastSnap = snap;
-        self.lastView = view;
-
         if (triggerAutoPair) {
             NSString *msb = nil, *lsb = nil;
             formatDockMacPair(&snap, &msb, &lsb);
             if (msb) {
                 [self.ble startPairingWithPrimaryMac:msb altMac:lsb timeoutSec:25.0];
+                if (self.ble.pairingActive) {
+                    snap.pairingInProgress = 1u;
+                    view.canManualPair = 0u;
+                }
             }
         }
+
+        self.lastSnap = snap;
+        self.lastView = view;
 
         [self dispatchNotificationsForMask:notifyMask view:&view];
         [self updateUiFromSnapshot:&snap view:&view];
         [self reschedulePollTimerIfNeeded:view.pollIntervalMs];
+    }
+    self.inRefresh = NO;
+    if (self.refreshPending) {
+        self.refreshPending = NO;
+        __weak ShengPenMenuBarController *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf refreshNow];
+        });
     }
 }
 
@@ -1063,7 +1128,7 @@ static void postLocalNotificationIfEnabled(NSString *identifier, NSString *title
     BOOL showPct = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefShowBatteryPercent];
 
     if (self.statusItem.button) {
-        self.statusItem.button.image = makeStylusStatusIcon(v->status);
+        self.statusItem.button.image = cachedStylusStatusIcon(v->status);
         if (showPct && v->bestBattery >= 0) {
             self.statusItem.button.title = [NSString stringWithFormat:@" %d%%", v->bestBattery];
         } else {
@@ -1320,6 +1385,7 @@ static void handleCliSignal(int sig) {
 
 - (void)pollTick:(NSTimer *)timer {
     (void)timer;
+    if (self.done) return;
     @autoreleasepool {
         ShengPenDockSnapshot snap = captureSnapshot(self.ble.isPoweredOn, self.ble.pairingActive);
         if (snap.bleConnected) {

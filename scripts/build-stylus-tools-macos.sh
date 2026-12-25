@@ -17,7 +17,7 @@ echo "=== 1. Compiling ShengPenDock (arm64, -Wall -Wextra -Werror -fobjc-arc) ==
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=15.0 -O2 \
     -Wall -Wextra -Werror -fobjc-arc \
     -framework Foundation -framework AppKit -framework IOKit \
-    -framework CoreBluetooth -framework IOBluetooth -framework UserNotifications \
+    -framework CoreBluetooth -framework UserNotifications \
     "$TOOLS_SRC/sheng-pen-dock.m" \
     -o "$OUT_DIR/ShengPenDock.app/Contents/MacOS/ShengPenDock"
 
