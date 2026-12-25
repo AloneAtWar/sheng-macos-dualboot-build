@@ -14,7 +14,7 @@ struct IOService;
 typedef struct IOService IOService;
 #endif
 
-IOService *sheng_pen_hid_allocate(unsigned mode, unsigned pmax, unsigned tilt_scale);
+IOService *sheng_pen_hid_allocate(unsigned mode, unsigned pmax, unsigned tilt_scale, unsigned pressure_scale);
 int sheng_pen_hid_active(void);
 uint32_t sheng_pen_hid_event_count(void);
 int sheng_pen_hid_report(int x, int y, unsigned pressure, unsigned flags, int tx, int ty);

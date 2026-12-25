@@ -781,7 +781,7 @@ static void copyDiag(ShengPenBleDiag *out) {
 
 
 def patch_hid_probe(device: Path) -> None:
-    """Wire touch-pen=<1..5> allocation (NativeHidInput modes 1..3 & ShengPenHidService modes 4..5)."""
+    """Wire touch-pen=<1..6> allocation (NativeHidInput modes 1..3 & ShengPenHidService modes 4..6)."""
     hid_probe = device / "package/HidInputProbe.cpp"
 
     replace_once(
@@ -793,7 +793,7 @@ def patch_hid_probe(device: Path) -> None:
         "extern \"C\" IOService *native_hid_pen_pointer_allocate(void) __attribute__((weak_import));\n"
         "extern \"C\" void native_hid_pen_ble_start(void) __attribute__((weak_import));\n"
         "extern \"C\" void sheng_pen_hid_static_init(void) __asm__(\"__GLOBAL__sub_I_ShengPenHidService.cpp\") __attribute__((weak_import));\n"
-        "extern \"C\" IOService *sheng_pen_hid_allocate(unsigned, unsigned, unsigned) __attribute__((weak_import));\n"
+        "extern \"C\" IOService *sheng_pen_hid_allocate(unsigned, unsigned, unsigned, unsigned) __attribute__((weak_import));\n"
         "#endif\n",
         "HidInputProbe.cpp declare pen & ShengPenHidService allocators",
     )
@@ -843,16 +843,17 @@ def patch_hid_probe(device: Path) -> None:
         "            &sheng_pen_hid_static_init && &sheng_pen_hid_allocate &&\n"
         "            PE_parse_boot_argn(\"touch-pen\", &penSvcMode, sizeof(penSvcMode)) &&\n"
         "            (penSvcMode >= 4u && penSvcMode <= 6u)) {\n"
-        "            unsigned penModel = 1u, penPmax = 0u, penTiltScale = 0u;\n"
+        "            unsigned penModel = 1u, penPmax = 0u, penTiltScale = 0u, penPscale = 0u;\n"
         "            PE_parse_boot_argn(\"touch-pen-model\", &penModel, sizeof(penModel));\n"
         "            PE_parse_boot_argn(\"touch-pen-pmax\", &penPmax, sizeof(penPmax));\n"
         "            PE_parse_boot_argn(\"touch-pen-tilt-scale\", &penTiltScale, sizeof(penTiltScale));\n"
+        "            PE_parse_boot_argn(\"touch-pen-pscale\", &penPscale, sizeof(penPscale));\n"
         "            if (penPmax == 0u) penPmax = (penModel == 2u) ? 8191u : 4095u;\n"
         "            void *penHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);\n"
         "            if (penHandle) {\n"
         "                sheng_pen_hid_static_init();\n"
         "                if (OSMetaClass::postModLoad(penHandle) == 0) {\n"
-        "                    IOService *penSvc = sheng_pen_hid_allocate(penSvcMode, penPmax, penTiltScale);\n"
+        "                    IOService *penSvc = sheng_pen_hid_allocate(penSvcMode, penPmax, penTiltScale, penPscale);\n"
         "                    const bool penSvcAttached = penSvc && penSvc->metaCast(\"IOHIDEventService\") && penSvc->init() && penSvc->attach(resource);\n"
         "                    if (!penSvcAttached || !penSvc->start(resource)) {\n"
         "                        if (penSvcAttached) penSvc->detach(resource);\n"
@@ -865,7 +866,7 @@ def patch_hid_probe(device: Path) -> None:
         "        }\n"
         "#endif\n"
         "        OSSafeReleaseNULL(resource);OSSafeReleaseNULL(match);\n",
-        "HidInputProbe.cpp allocate ShengPenHidService (modes 4/5) and start penBle",
+        "HidInputProbe.cpp allocate ShengPenHidService (modes 4..6) and start penBle",
     )
 
 
