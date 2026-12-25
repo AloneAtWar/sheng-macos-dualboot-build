@@ -16,7 +16,8 @@ mkdir -p "$OUT_DIR/ShengPenDock.app/Contents/MacOS" \
 echo "=== 1. Compiling ShengPenDock (arm64, -Wall -Wextra -Werror -fobjc-arc) ==="
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=15.0 -O2 \
     -Wall -Wextra -Werror -fobjc-arc \
-    -framework Foundation -framework AppKit -framework IOKit \
+    -framework Foundation -framework AppKit -framework ApplicationServices \
+    -framework CoreGraphics -framework IOKit \
     -framework CoreBluetooth -framework UserNotifications \
     "$TOOLS_SRC/sheng-pen-dock.m" \
     -o "$OUT_DIR/ShengPenDock.app/Contents/MacOS/ShengPenDock"
@@ -49,9 +50,9 @@ cat > "$OUT_DIR/ShengPenDock.app/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.6.0</string>
+    <string>2.0.0</string>
     <key>CFBundleVersion</key>
-    <string>1.6.0</string>
+    <string>2.0.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>LSUIElement</key>

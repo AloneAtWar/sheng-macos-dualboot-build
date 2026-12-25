@@ -444,15 +444,24 @@ static inline void sheng_pen_dock_step(ShengPenDockStateMachine *sm,
         return;
     }
 
+    // Real Xiaomi Pad 6S Pro hardware telemetry: hall3 and hall4 are ACTIVE-LOW
+    // (0 = magnet present, 1 = no magnet). Gate every field strictly by validMask
+    // so validMask == 0 never falsely reports docked.
     const uint8_t hall3_ok = (snap->validMask & SHENG_PEN_VALID_HALL3) ? 1u : 0u;
     const uint8_t hall4_ok = (snap->validMask & SHENG_PEN_VALID_HALL4) ? 1u : 0u;
-    const uint8_t dock_present = (snap->dockFound &&
-        ((hall3_ok && snap->hall3 != 0u) || (hall4_ok && snap->hall4 != 0u))) ? 1u : 0u;
+    const uint8_t hall_active = (snap->dockFound &&
+        ((hall3_ok && snap->hall3 == 0u) || (hall4_ok && snap->hall4 == 0u))) ? 1u : 0u;
+    const uint32_t tx_state = (snap->dockFound && (snap->validMask & SHENG_PEN_VALID_TX_STATE))
+        ? snap->txState : 0u;
+    const uint32_t vout_mv  = (snap->dockFound && (snap->validMask & SHENG_PEN_VALID_TX_VOUT))
+        ? snap->voutMv  : 0u;
+    const uint32_t iout_ma  = (snap->dockFound && (snap->validMask & SHENG_PEN_VALID_TX_IOUT))
+        ? snap->ioutMa  : 0u;
+    const uint8_t tx_active = (snap->dockFound &&
+        (tx_state != 0u || vout_mv > 3000u || iout_ma > 0u)) ? 1u : 0u;
     const uint8_t place_err = (snap->dockFound && (snap->validMask & SHENG_PEN_VALID_PLACE_ERROR) &&
         snap->placeErr != 0u) ? 1u : 0u;
-    const uint32_t tx_state = (snap->validMask & SHENG_PEN_VALID_TX_STATE) ? snap->txState : 0u;
-    const uint32_t vout_mv  = (snap->validMask & SHENG_PEN_VALID_TX_VOUT)  ? snap->voutMv  : 0u;
-    const uint32_t iout_ma  = (snap->validMask & SHENG_PEN_VALID_TX_IOUT)  ? snap->ioutMa  : 0u;
+    const uint8_t dock_present = (hall_active || tx_active || place_err) ? 1u : 0u;
     const int32_t  dock_soc = (snap->dockFound && (snap->validMask & SHENG_PEN_VALID_SOC) &&
         snap->soc >= 0 && snap->soc <= 100) ? snap->soc : -1;
     const int32_t  ble_batt = (snap->bleConnected && snap->bleBattery >= 0 && snap->bleBattery <= 100)
@@ -463,7 +472,7 @@ static inline void sheng_pen_dock_step(ShengPenDockStateMachine *sm,
     // 1. Compute UI status priority order
     if (dock_present && place_err) {
         view.status = SHENG_PEN_UI_MISALIGNED;
-    } else if (dock_present && (tx_state != 0u || iout_ma > 0u || vout_mv > 3000u)) {
+    } else if (dock_present && tx_active) {
         view.status = SHENG_PEN_UI_CHARGING;
         view.powerMw = (uint32_t)(((uint64_t)vout_mv * (uint64_t)iout_ma + 500ull) / 1000ull);
     } else if (dock_present) {

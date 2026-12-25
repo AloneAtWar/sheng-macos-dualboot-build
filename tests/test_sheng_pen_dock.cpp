@@ -1,18 +1,24 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host unit tests for ShengPenDockCore.h (state machine, battery resolver,
-// auto-pair debounce & exponential backoff, notification edge triggers, MAC
-// codec, and bounded kernel [pen] diag parser).
+// Host unit tests for ShengPenDockCore.h (active-low Hall polarity, state
+// machine, battery resolver, auto-pair debounce & exponential backoff,
+// notification edge triggers, MAC codec, bounded kernel [pen] diag parser)
+// and ShengPenSettingsCore.h (3-button remapper, Focus Pen 80 ms HID key
+// correlation, AXRole/Bundle smart scroll bypass, tap-vs-drag, and inertia).
 
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 
 #include "../assets/stylus-m80p/macos-tools/ShengPenDockCore.h"
+#include "../assets/stylus-m80p/macos-tools/ShengPenSettingsCore.h"
 
 static ShengPenDockSnapshot makeBaseSnap(uint64_t nowMs) {
     ShengPenDockSnapshot s;
     memset(&s, 0, sizeof(s));
+    s.hall3 = 1u; // active-low: 1 = no magnet
+    s.hall4 = 1u; // active-low: 1 = no magnet
     s.soc = -1;
     s.bleBattery = -1;
     s.btPoweredOn = 1u;
@@ -77,6 +83,101 @@ static void test_kernel_diag_parser() {
     printf("[PASS] test_kernel_diag_parser\n");
 }
 
+static void test_active_low_hall_hardware_states() {
+    ShengPenDockStateMachine sm;
+    sheng_pen_dock_sm_init(&sm);
+    ShengPenDockViewState view;
+    uint32_t notify = 0u;
+    int autoPair = 0;
+
+    // 1. Empty validMask == 0 must NEVER report docked even if raw fields are 0 / non-zero
+    ShengPenDockSnapshot s = makeBaseSnap(1000ull);
+    s.dockFound = 1u;
+    s.validMask = 0u;
+    s.hall3 = 0u;
+    s.hall4 = 0u;
+    s.txState = 128u;
+    s.voutMv = 4954u;
+    s.ioutMa = 261u;
+    s.placeErr = 2u;
+    s.soc = 100;
+    sheng_pen_dock_step(&sm, &s, &view, &notify, &autoPair);
+    assert(view.dockPresent == 0u);
+    assert(view.status == SHENG_PEN_UI_DISCONNECTED);
+    assert(view.bestBattery == -1);
+
+    // 2. Real hardware: Docked & charging (hall3=1, hall4=0, soc=100, txState=128, placeErr=0, iout=261, vout=4954)
+    s = makeBaseSnap(3000ull);
+    s.dockFound = 1u;
+    s.validMask = SHENG_PEN_VALID_HALL3 | SHENG_PEN_VALID_HALL4 | SHENG_PEN_VALID_SOC |
+                  SHENG_PEN_VALID_TX_STATE | SHENG_PEN_VALID_TX_VOUT | SHENG_PEN_VALID_TX_IOUT |
+                  SHENG_PEN_VALID_PLACE_ERROR;
+    s.hall3 = 1u;
+    s.hall4 = 0u;
+    s.soc = 100;
+    s.txState = 128u;
+    s.placeErr = 0u;
+    s.ioutMa = 261u;
+    s.voutMv = 4954u;
+    sheng_pen_dock_step(&sm, &s, &view, &notify, &autoPair);
+    assert(view.dockPresent == 1u);
+    assert(view.status == SHENG_PEN_UI_CHARGING);
+    assert(view.bestBattery == 100 && view.batterySource == SHENG_PEN_BATT_SRC_DOCK);
+    assert(view.powerMw == 1293u); // (4954 * 261 + 500) / 1000 = 1293
+    assert((notify & SHENG_PEN_NOTIFY_CHARGING_STARTED) != 0u);
+
+    // 3. Real hardware: Docked & misaligned (hall3=0, hall4=1, placeErr=2)
+    s = makeBaseSnap(5000ull);
+    s.dockFound = 1u;
+    s.validMask = SHENG_PEN_VALID_HALL3 | SHENG_PEN_VALID_HALL4 | SHENG_PEN_VALID_PLACE_ERROR;
+    s.hall3 = 0u;
+    s.hall4 = 1u;
+    s.placeErr = 2u;
+    sheng_pen_dock_step(&sm, &s, &view, &notify, &autoPair);
+    assert(view.dockPresent == 1u);
+    assert(view.status == SHENG_PEN_UI_MISALIGNED);
+
+    // 4. Real hardware: Undocked pen in hand (hall3=1, hall4=1, soc=-1, txState=0, placeErr=0, iout=0, vout=0)
+    s = makeBaseSnap(7000ull);
+    s.dockFound = 1u;
+    s.validMask = SHENG_PEN_VALID_HALL3 | SHENG_PEN_VALID_HALL4 | SHENG_PEN_VALID_TX_STATE |
+                  SHENG_PEN_VALID_TX_VOUT | SHENG_PEN_VALID_TX_IOUT | SHENG_PEN_VALID_PLACE_ERROR;
+    s.hall3 = 1u;
+    s.hall4 = 1u;
+    s.soc = -1;
+    s.txState = 0u;
+    s.placeErr = 0u;
+    s.ioutMa = 0u;
+    s.voutMv = 0u;
+    s.bleConnected = 1u;
+    s.bleBattery = 96;
+    sheng_pen_dock_step(&sm, &s, &view, &notify, &autoPair);
+    assert(view.dockPresent == 0u);
+    assert(view.status == SHENG_PEN_UI_CONNECTED);
+    assert(view.bestBattery == 96 && view.batterySource == SHENG_PEN_BATT_SRC_BLE);
+
+    // Undocked & BLE disconnected with hall3=1, hall4=1 -> DISCONNECTED
+    s.bleConnected = 0u;
+    s.bleBattery = -1;
+    s.nowMs = 9000ull;
+    sheng_pen_dock_step(&sm, &s, &view, &notify, &autoPair);
+    assert(view.dockPresent == 0u);
+    assert(view.status == SHENG_PEN_UI_DISCONNECTED);
+
+    // 5. Docked full standby (hall3=1, hall4=0, txState=0, vout=0, iout=0) -> DOCKED_IDLE
+    s.hall3 = 1u;
+    s.hall4 = 0u;
+    s.validMask |= SHENG_PEN_VALID_SOC;
+    s.soc = 100;
+    s.nowMs = 11000ull;
+    sheng_pen_dock_step(&sm, &s, &view, &notify, &autoPair);
+    assert(view.dockPresent == 1u);
+    assert(view.status == SHENG_PEN_UI_DOCKED_IDLE);
+    assert(view.bestBattery == 100 && view.batterySource == SHENG_PEN_BATT_SRC_DOCK);
+
+    printf("[PASS] test_active_low_hall_hardware_states\n");
+}
+
 static void test_status_priority_and_battery_resolver() {
     ShengPenDockStateMachine sm;
     sheng_pen_dock_sm_init(&sm);
@@ -92,14 +193,16 @@ static void test_status_priority_and_battery_resolver() {
     assert(view.pollIntervalMs == SHENG_PEN_POLL_IDLE_MS);
     assert(notify == SHENG_PEN_NOTIFY_NONE);
 
-    // 2. Docked & charging -> dock SOC preferred over BLE battery, powerMw computed
+    // 2. Docked & charging (active-low hall4=0) -> dock SOC preferred over BLE battery
     s = makeBaseSnap(3000ull);
     s.dockFound = 1u;
-    s.validMask = SHENG_PEN_VALID_HALL3 | SHENG_PEN_VALID_SOC | SHENG_PEN_VALID_TX_STATE |
-                  SHENG_PEN_VALID_TX_VOUT | SHENG_PEN_VALID_TX_IOUT | SHENG_PEN_VALID_PLACE_ERROR;
+    s.validMask = SHENG_PEN_VALID_HALL3 | SHENG_PEN_VALID_HALL4 | SHENG_PEN_VALID_SOC |
+                  SHENG_PEN_VALID_TX_STATE | SHENG_PEN_VALID_TX_VOUT | SHENG_PEN_VALID_TX_IOUT |
+                  SHENG_PEN_VALID_PLACE_ERROR;
     s.hall3 = 1u;
+    s.hall4 = 0u;
     s.soc = 88;
-    s.txState = 2u;
+    s.txState = 128u;
     s.voutMv = 4950u;
     s.ioutMa = 252u;
     s.placeErr = 0u;
@@ -113,7 +216,9 @@ static void test_status_priority_and_battery_resolver() {
     assert(notify == SHENG_PEN_NOTIFY_CHARGING_STARTED);
 
     // 3. Misaligned overrides charging
-    s.placeErr = 1u;
+    s.hall3 = 0u;
+    s.hall4 = 1u;
+    s.placeErr = 2u;
     s.nowMs = 5000ull;
     sheng_pen_dock_step(&sm, &s, &view, &notify, &autoPair);
     assert(view.status == SHENG_PEN_UI_MISALIGNED);
@@ -127,7 +232,9 @@ static void test_status_priority_and_battery_resolver() {
     sheng_pen_dock_step(&sm, &s, &view, &notify, &autoPair);
     assert((notify & SHENG_PEN_NOTIFY_MISALIGNED) == 0u);
 
-    // 4. Docked full standby (no TX current/state/vout)
+    // 4. Docked full standby (no TX current/state/vout, active-low hall4=0)
+    s.hall3 = 1u;
+    s.hall4 = 0u;
     s.placeErr = 0u;
     s.txState = 0u;
     s.voutMv = 0u;
@@ -138,12 +245,14 @@ static void test_status_priority_and_battery_resolver() {
     assert(view.status == SHENG_PEN_UI_DOCKED_IDLE);
     assert(view.bestBattery == 100 && view.batterySource == SHENG_PEN_BATT_SRC_DOCK);
 
-    // 5. Undocked & BLE connected without BLE battery -> falls back to < 30 min cached 100%
-    s.hall3 = 0u;
+    // 5. Undocked (hall3=1, hall4=1) & BLE connected without BLE battery -> falls back to < 30 min cached 100%
+    s.hall3 = 1u;
+    s.hall4 = 1u;
     s.bleConnected = 1u;
     s.bleBattery = -1;
     s.nowMs = 15000ull;
     sheng_pen_dock_step(&sm, &s, &view, &notify, &autoPair);
+    assert(view.dockPresent == 0u);
     assert(view.status == SHENG_PEN_UI_CONNECTED);
     assert(view.bestBattery == 100 && view.batterySource == SHENG_PEN_BATT_SRC_CACHED);
 
@@ -164,14 +273,17 @@ static void test_auto_pair_debounce_and_backoff() {
 
     ShengPenDockSnapshot s = makeBaseSnap(1000ull);
     s.dockFound = 1u;
-    s.validMask = SHENG_PEN_VALID_HALL3 | SHENG_PEN_VALID_MAC_LOW | SHENG_PEN_VALID_MAC_HIGH |
+    s.validMask = SHENG_PEN_VALID_HALL3 | SHENG_PEN_VALID_HALL4 |
+                  SHENG_PEN_VALID_MAC_LOW | SHENG_PEN_VALID_MAC_HIGH |
                   SHENG_PEN_VALID_PLACE_ERROR;
     s.hall3 = 1u;
+    s.hall4 = 0u; // active-low magnet present
     s.macValid = 1u;
     s.bleConnected = 0u;
 
     // t=1000: first dock sample -> starts 1.5s debounce, does NOT trigger yet
     sheng_pen_dock_step(&sm, &s, &view, &notify, &autoPair);
+    assert(view.dockPresent == 1u);
     assert(autoPair == 0);
 
     // t=2000: 1.0s < 1.5s -> still debouncing
@@ -218,14 +330,16 @@ static void test_auto_pair_debounce_and_backoff() {
     sheng_pen_dock_step(&sm, &s, &view, &notify, &autoPair);
     assert(autoPair == 0);
 
-    // Undock resets backoff
-    s.hall3 = 0u;
+    // Undock (hall3=1, hall4=1) resets backoff
+    s.hall3 = 1u;
+    s.hall4 = 1u;
     s.nowMs = 1002000ull;
     sheng_pen_dock_step(&sm, &s, &view, &notify, &autoPair);
+    assert(view.dockPresent == 0u);
     assert(sm.autoPairExhausted == 0u && sm.consecutiveFailures == 0u);
 
-    // Redock -> triggers cleanly after 1.5s steady dock
-    s.hall3 = 1u;
+    // Redock (hall4=0) -> triggers cleanly after 1.5s steady dock
+    s.hall4 = 0u;
     s.nowMs = 1005000ull;
     sheng_pen_dock_step(&sm, &s, &view, &notify, &autoPair);
     assert(autoPair == 0);
@@ -234,7 +348,7 @@ static void test_auto_pair_debounce_and_backoff() {
     assert(autoPair == 1);
 
     // Pairing -> BLE connected fires NOTIFY_PAIRED_CONNECTED once
-    s.hall3 = 0u;
+    s.hall4 = 1u;
     s.bleConnected = 1u;
     s.bleBattery = 75;
     s.nowMs = 1009000ull;
@@ -289,12 +403,301 @@ static void test_low_battery_hysteresis() {
     printf("[PASS] test_low_battery_hysteresis\n");
 }
 
+// ============================================================================
+// ShengPenSettingsCore.h Exhaustive Host Tests
+// ============================================================================
+
+static void test_settings_config_presets_and_sanitize() {
+    ShengPenUserConfig cfg;
+    sheng_pen_config_init_default(&cfg);
+
+    // Default mode has zero overhead: no event tap required!
+    assert(cfg.scrollMode == SHENG_SCROLL_OFF);
+    assert(cfg.naturalScroll == 1u && cfg.inertiaEnabled == 1u);
+    assert(cfg.lowerKeyAction == SHENG_BTN_NATIVE);
+    assert(cfg.upperKeyAction == SHENG_BTN_NATIVE);
+    assert(cfg.focusKeyAction == SHENG_BTN_NATIVE);
+    assert(sheng_pen_config_needs_event_tap(&cfg) == 0);
+    assert(sheng_pen_config_has_hold_scroll_button(&cfg) == 0);
+    assert(sheng_pen_bundle_in_csv(cfg.bypassBundles, "com.apple.freeform") == 1);
+    assert(sheng_pen_bundle_in_csv(cfg.bypassBundles, "com.apple.Safari") == 0);
+
+    // Tablet browse preset
+    sheng_pen_config_apply_preset(&cfg, SHENG_PRESET_TABLET_BROWSE);
+    assert(cfg.scrollMode == SHENG_SCROLL_SMART_GLOBAL);
+    assert(cfg.lowerKeyAction == SHENG_BTN_RIGHT_CLICK);
+    assert(cfg.upperKeyAction == SHENG_BTN_BROWSER_BACK);
+    assert(cfg.focusKeyAction == SHENG_BTN_SCREENSHOT);
+    assert(sheng_pen_config_needs_event_tap(&cfg) == 1);
+
+    // Creative preset
+    sheng_pen_config_apply_preset(&cfg, SHENG_PRESET_CREATIVE);
+    assert(cfg.scrollMode == SHENG_SCROLL_HOLD_BUTTON);
+    assert(cfg.lowerKeyAction == SHENG_BTN_HOLD_SCROLL);
+    assert(cfg.upperKeyAction == SHENG_BTN_UNDO);
+    assert(cfg.focusKeyAction == SHENG_BTN_REDO);
+    assert(sheng_pen_config_has_hold_scroll_button(&cfg) == 1);
+    assert(sheng_pen_config_needs_event_tap(&cfg) == 1);
+
+    // Default preset restores zero-overhead native state
+    sheng_pen_config_apply_preset(&cfg, SHENG_PRESET_DEFAULT);
+    assert(sheng_pen_config_needs_event_tap(&cfg) == 0);
+
+    // Sanitization of out-of-range & NaN values
+    cfg.scrollMode = (ShengPenScrollMode)99;
+    cfg.lowerKeyAction = (ShengPenButtonAction)-5;
+    cfg.upperKeyAction = (ShengPenButtonAction)999;
+    cfg.focusKeyAction = SHENG_BTN_DISABLED;
+    cfg.scrollSensitivity = NAN;
+    cfg.dragThresholdPx = 42.0;
+    sheng_pen_config_sanitize(&cfg);
+    assert(cfg.scrollMode == SHENG_SCROLL_OFF);
+    assert(cfg.lowerKeyAction == SHENG_BTN_NATIVE);
+    assert(cfg.upperKeyAction == SHENG_BTN_NATIVE);
+    assert(cfg.focusKeyAction == SHENG_BTN_DISABLED);
+    assert(cfg.scrollSensitivity == SHENG_PEN_SENSITIVITY_MIN);
+    assert(cfg.dragThresholdPx == SHENG_PEN_DRAG_THRESHOLD_MAX);
+    assert(sheng_pen_config_needs_event_tap(&cfg) == 1);
+
+    printf("[PASS] test_settings_config_presets_and_sanitize\n");
+}
+
+static void test_settings_key_correlator_and_keyboard_isolation() {
+    // Key slot mapping
+    assert(sheng_pen_key_slot_from_hid_usage(0x4Eu) == SHENG_PEN_KEY_LOWER);
+    assert(sheng_pen_key_slot_from_hid_usage(0x4Bu) == SHENG_PEN_KEY_UPPER);
+    assert(sheng_pen_key_slot_from_hid_usage(0x6Eu) == SHENG_PEN_KEY_FOCUS);
+    assert(sheng_pen_key_slot_from_hid_usage(0x04u) == SHENG_PEN_KEY_NONE);
+    assert(sheng_pen_key_slot_from_vk(121) == SHENG_PEN_KEY_LOWER);
+    assert(sheng_pen_key_slot_from_vk(116) == SHENG_PEN_KEY_UPPER);
+    assert(sheng_pen_key_slot_from_vk(80) == SHENG_PEN_KEY_FOCUS);
+    assert(sheng_pen_key_slot_from_vk(0) == SHENG_PEN_KEY_NONE);
+    assert(sheng_pen_hid_usage_for_slot(SHENG_PEN_KEY_LOWER) == 0x4Eu);
+    assert(sheng_pen_hid_usage_for_slot(SHENG_PEN_KEY_UPPER) == 0x4Bu);
+    assert(sheng_pen_hid_usage_for_slot(SHENG_PEN_KEY_FOCUS) == 0x6Eu);
+
+    ShengPenKeyCorrelator corr;
+    sheng_pen_key_correlator_init(&corr);
+    ShengPenUserConfig cfg;
+    sheng_pen_config_init_default(&cfg);
+    cfg.lowerKeyAction = SHENG_BTN_HOLD_SCROLL;
+
+    // 1. Main Xiaomi Magnetic Keyboard presses PageDown -> NO Focus Pen HID report -> MUST NOT match!
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 1, 0, 1000ull) == 0);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 0, 0, 1050ull) == 0);
+    assert(sheng_pen_key_correlator_is_hold_scroll_active(&corr, &cfg) == 0);
+
+    // 2. Focus Pen HID reports 0x4E down at t=2000, CG KeyDown arrives at t=2035 (35ms <= 80ms) -> matches!
+    sheng_pen_key_correlator_record_hid(&corr, SHENG_PEN_KEY_LOWER, 1, 2000ull);
+    assert(sheng_pen_key_correlator_is_hold_scroll_active(&corr, &cfg) == 1);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 1, 0, 2035ull) == 1);
+    // Double-claim by another non-repeat KeyDown from main keyboard 5ms later -> rejected!
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 1, 0, 2040ull) == 0);
+    // Auto-repeat while Focus Pen key is held -> matches!
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 1, 1, 2400ull) == 1);
+    // Paired KeyUp -> matches & clears active hold-scroll state!
+    sheng_pen_key_correlator_record_hid(&corr, SHENG_PEN_KEY_LOWER, 0, 2600ull);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 0, 0, 2610ull) == 1);
+    assert(sheng_pen_key_correlator_is_hold_scroll_active(&corr, &cfg) == 0);
+
+    // 3. Stale Focus Pen HID report (> 80ms ago) -> main keyboard PageDown MUST NOT match!
+    sheng_pen_key_correlator_record_hid(&corr, SHENG_PEN_KEY_UPPER, 1, 5000ull);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_UPPER, 1, 0, 5081ull) == 0);
+    // Exact boundary (80ms) matches cleanly on fresh report
+    sheng_pen_key_correlator_record_hid(&corr, SHENG_PEN_KEY_FOCUS, 1, 6000ull);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_FOCUS, 1, 0, 6080ull) == 1);
+
+    printf("[PASS] test_settings_key_correlator_and_keyboard_isolation\n");
+}
+
+static void test_settings_drag_bypass_classifier() {
+    ShengPenUserConfig cfg;
+    sheng_pen_config_init_default(&cfg);
+
+    // 1. OFF mode -> never intercepts drags
+    assert(sheng_pen_should_intercept_drag(&cfg, 1, 0, 0, "com.apple.Safari", "AXWebArea", 0) == SHENG_DRAG_PASSTHROUGH);
+
+    // 2. HOLD_BUTTON mode -> passthrough without hold key, HOLD_SCROLL when key held (even in drawing app)
+    cfg.scrollMode = SHENG_SCROLL_HOLD_BUTTON;
+    cfg.lowerKeyAction = SHENG_BTN_HOLD_SCROLL;
+    assert(sheng_pen_should_intercept_drag(&cfg, 1, 0, 0, "com.apple.Safari", "AXWebArea", 0) == SHENG_DRAG_PASSTHROUGH);
+    assert(sheng_pen_should_intercept_drag(&cfg, 1, 1, 0, "org.kde.krita", "AXGroup", 0) == SHENG_DRAG_HOLD_SCROLL);
+
+    // 3. SMART_GLOBAL mode
+    cfg.scrollMode = SHENG_SCROLL_SMART_GLOBAL;
+    // Trackpad/mouse (is_stylus=0) -> NEVER intercepted!
+    assert(sheng_pen_should_intercept_drag(&cfg, 0, 0, 0, "com.apple.Safari", "AXWebArea", 0) == SHENG_DRAG_PASSTHROUGH);
+    // Modifier bypass (Shift/Cmd/Opt/Ctrl) -> native text select / drag!
+    assert(sheng_pen_should_intercept_drag(&cfg, 1, 0, 1, "com.apple.Safari", "AXWebArea", 0) == SHENG_DRAG_PASSTHROUGH);
+    // Drawing / creative apps (case-insensitive CSV + custom bundle ID) -> native drawing!
+    assert(sheng_pen_should_intercept_drag(&cfg, 1, 0, 0, "com.apple.freeform", "AXScrollArea", 0) == SHENG_DRAG_PASSTHROUGH);
+    assert(sheng_pen_should_intercept_drag(&cfg, 1, 0, 0, "COM.APPLE.PREVIEW", "AXGroup", 0) == SHENG_DRAG_PASSTHROUGH);
+    assert(sheng_pen_should_intercept_drag(&cfg, 1, 0, 0, "org.kde.krita", "AXUnknown", 0) == SHENG_DRAG_PASSTHROUGH);
+    assert(sheng_pen_should_intercept_drag(&cfg, 1, 0, 0, "com.figma.Desktop", "AXWebArea", 0) == SHENG_DRAG_PASSTHROUGH);
+    // Custom bundle list with spaces & semicolons
+    sheng_pen_copy_str(cfg.bypassBundles, sizeof(cfg.bypassBundles), "  com.custom.Paint ; com.my.SketchApp , ");
+    assert(sheng_pen_should_intercept_drag(&cfg, 1, 0, 0, "com.custom.paint", "AXScrollArea", 0) == SHENG_DRAG_PASSTHROUGH);
+    assert(sheng_pen_should_intercept_drag(&cfg, 1, 0, 0, "com.my.SketchApp", "AXWebArea", 0) == SHENG_DRAG_PASSTHROUGH);
+    // Interactive AXRole controls -> native drag!
+    const char *bypassRoles[] = {
+        "AXSlider", "AXScrollBar", "AXValueIndicator", "AXSplitter",
+        "AXTitleBar", "AXCloseButton", "AXMinimizeButton", "AXZoomButton",
+        "AXToolbar", "AXMenuBar", "AXMenuItem", "AXDockItem",
+        "AXTab", "AXRadioButton", "AXPopUpButton", "AXComboBox",
+        "AXTextField", "AXGrowArea"
+    };
+    for (size_t i = 0; i < sizeof(bypassRoles) / sizeof(bypassRoles[0]); ++i) {
+        assert(sheng_pen_should_intercept_drag(&cfg, 1, 0, 0, "com.apple.Safari", bypassRoles[i], 0) == SHENG_DRAG_PASSTHROUGH);
+    }
+    // Editable text area -> native text selection!
+    assert(sheng_pen_should_intercept_drag(&cfg, 1, 0, 0, "com.apple.Safari", "AXTextArea", 1) == SHENG_DRAG_PASSTHROUGH);
+
+    // Scrollable content in normal apps -> SMART_SCROLL!
+    const char *scrollRoles[] = { "AXWebArea", "AXScrollArea", "AXList", "AXOutline", "AXTable", "AXStaticText", "AXGroup", "AXUnknown", nullptr };
+    for (size_t i = 0; i < sizeof(scrollRoles) / sizeof(scrollRoles[0]); ++i) {
+        assert(sheng_pen_should_intercept_drag(&cfg, 1, 0, 0, "com.apple.Safari", scrollRoles[i], 0) == SHENG_DRAG_SMART_SCROLL);
+    }
+
+    printf("[PASS] test_settings_drag_bypass_classifier\n");
+}
+
+static void test_settings_scroll_tap_vs_drag_and_direction() {
+    ShengPenUserConfig cfg;
+    sheng_pen_config_init_default(&cfg);
+    cfg.scrollMode = SHENG_SCROLL_SMART_GLOBAL;
+    cfg.naturalScroll = 1u;
+    cfg.inertiaEnabled = 0u;
+    cfg.scrollSensitivity = 1.2;
+    cfg.dragThresholdPx = 6.0;
+
+    ShengPenScrollEngine eng;
+    sheng_pen_scroll_engine_init(&eng);
+    ShengPenScrollOutput out;
+
+    // 1. Tap with small jitter (< 6pt) -> synthesizes crisp click at original point, zero scroll!
+    sheng_pen_scroll_on_down(&eng, &cfg, 300.0, 400.0, 1000ull, SHENG_DRAG_SMART_SCROLL, &out);
+    assert(out.consumeEvent == 1u && out.emitClick == 0u && out.emitScroll == 0u);
+    assert(eng.state == SHENG_SCROLL_STATE_PENDING);
+
+    sheng_pen_scroll_on_move(&eng, &cfg, 303.0, 404.0, 1016ull, 1, 0, &out); // dist = 5.0 < 6.0
+    assert(out.consumeEvent == 1u && out.emitScroll == 0u);
+    assert(eng.state == SHENG_SCROLL_STATE_PENDING);
+
+    sheng_pen_scroll_on_up(&eng, &cfg, 1040ull, &out);
+    assert(out.consumeEvent == 1u && out.emitClick == 1u);
+    assert(out.clickX == 300.0 && out.clickY == 400.0);
+    assert(eng.state == SHENG_SCROLL_STATE_IDLE);
+
+    // 2. Drag past threshold with naturalScroll=1: dragging UP (y decreases 400 -> 380) emits negative scrollDy
+    sheng_pen_scroll_on_down(&eng, &cfg, 300.0, 400.0, 2000ull, SHENG_DRAG_SMART_SCROLL, &out);
+    sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 380.0, 2016ull, 1, 0, &out); // dy = -20 * 1.2 = -24
+    assert(eng.state == SHENG_SCROLL_STATE_SCROLLING);
+    assert(out.consumeEvent == 1u && out.emitScroll == 1u);
+    assert(out.scrollDx == 0 && out.scrollDy == -24);
+
+    sheng_pen_scroll_on_up(&eng, &cfg, 2032ull, &out);
+    assert(out.consumeEvent == 1u && out.emitClick == 0u && out.startInertiaTimer == 0u);
+    assert(eng.state == SHENG_SCROLL_STATE_IDLE);
+
+    // 3. Classic scroll (naturalScroll=0): dragging UP (y decreases) emits positive scrollDy
+    cfg.naturalScroll = 0u;
+    sheng_pen_scroll_on_down(&eng, &cfg, 300.0, 400.0, 3000ull, SHENG_DRAG_SMART_SCROLL, &out);
+    sheng_pen_scroll_on_move(&eng, &cfg, 300.0, 380.0, 3016ull, 1, 0, &out);
+    assert(out.emitScroll == 1u && out.scrollDy == 24);
+    sheng_pen_scroll_on_up(&eng, &cfg, 3032ull, &out);
+    assert(eng.state == SHENG_SCROLL_STATE_IDLE);
+
+    printf("[PASS] test_settings_scroll_tap_vs_drag_and_direction\n");
+}
+
+static void test_settings_scroll_inertia_hover_and_smooth_page() {
+    ShengPenUserConfig cfg;
+    sheng_pen_config_init_default(&cfg);
+    cfg.scrollMode = SHENG_SCROLL_SMART_GLOBAL;
+    cfg.naturalScroll = 1u;
+    cfg.inertiaEnabled = 1u;
+    cfg.scrollSensitivity = 1.2;
+    cfg.dragThresholdPx = 6.0;
+
+    ShengPenScrollEngine eng;
+    sheng_pen_scroll_engine_init(&eng);
+    ShengPenScrollOutput out;
+
+    // 1. Fast upward flick -> launches inertia timer, decays monotonically, stops cleanly
+    sheng_pen_scroll_on_down(&eng, &cfg, 200.0, 500.0, 1000ull, SHENG_DRAG_SMART_SCROLL, &out);
+    sheng_pen_scroll_on_move(&eng, &cfg, 200.0, 470.0, 1016ull, 1, 0, &out);
+    sheng_pen_scroll_on_move(&eng, &cfg, 200.0, 430.0, 1032ull, 1, 0, &out);
+    sheng_pen_scroll_on_up(&eng, &cfg, 1040ull, &out);
+    assert(out.startInertiaTimer == 1u);
+    assert(eng.state == SHENG_SCROLL_STATE_INERTIA);
+
+    int32_t totalDy = 0;
+    int ticks = 0;
+    uint64_t t = 1040ull;
+    while (eng.state == SHENG_SCROLL_STATE_INERTIA && ticks < 500) {
+        t += 8ull;
+        sheng_pen_scroll_on_inertia_tick(&eng, t, &out);
+        if (out.emitScroll) {
+            assert(out.scrollDy <= 0); // Must never reverse sign
+            totalDy += out.scrollDy;
+        }
+        ticks++;
+    }
+    assert(eng.state == SHENG_SCROLL_STATE_IDLE);
+    assert(out.stopInertiaTimer == 1u);
+    assert(totalDy < -100); // Meaningful smooth glide
+
+    // 2. Pause before lift (> 120ms) suppresses fling cleanly
+    sheng_pen_scroll_on_down(&eng, &cfg, 200.0, 500.0, 5000ull, SHENG_DRAG_SMART_SCROLL, &out);
+    sheng_pen_scroll_on_move(&eng, &cfg, 200.0, 440.0, 5016ull, 1, 0, &out);
+    sheng_pen_scroll_on_up(&eng, &cfg, 5200ull, &out); // 184ms pause > 120ms
+    assert(out.startInertiaTimer == 0u);
+    assert(eng.state == SHENG_SCROLL_STATE_IDLE);
+
+    // 3. Instant inertia cancel on new pen down
+    sheng_pen_scroll_trigger_smooth_page(&eng, &cfg, 1, 6000ull, &out);
+    assert(out.startInertiaTimer == 1u && eng.state == SHENG_SCROLL_STATE_INERTIA);
+    sheng_pen_scroll_on_inertia_tick(&eng, 6008ull, &out);
+    assert(out.emitScroll == 1u && out.scrollDy < 0); // page_down -> negative wheel1
+    sheng_pen_scroll_on_down(&eng, &cfg, 200.0, 200.0, 6020ull, SHENG_DRAG_PASSTHROUGH, &out);
+    assert(out.stopInertiaTimer == 1u && eng.state == SHENG_SCROLL_STATE_IDLE);
+
+    // Smooth page UP -> positive wheel1 + explicit cancel
+    sheng_pen_scroll_trigger_smooth_page(&eng, &cfg, 0, 7000ull, &out);
+    assert(out.startInertiaTimer == 1u && eng.state == SHENG_SCROLL_STATE_INERTIA);
+    sheng_pen_scroll_on_inertia_tick(&eng, 7008ull, &out);
+    assert(out.emitScroll == 1u && out.scrollDy > 0);
+    sheng_pen_scroll_cancel_inertia(&eng, &out);
+    assert(out.stopInertiaTimer == 1u && eng.state == SHENG_SCROLL_STATE_IDLE);
+
+    // 4. Hold-scroll hover mode (MouseMoved while holding side button, zero tip contact required)
+    cfg.scrollMode = SHENG_SCROLL_HOLD_BUTTON;
+    cfg.lowerKeyAction = SHENG_BTN_HOLD_SCROLL;
+    sheng_pen_scroll_on_move(&eng, &cfg, 400.0, 400.0, 8000ull, 0, 1, &out);
+    assert(eng.state == SHENG_SCROLL_STATE_SCROLLING && eng.holdHoverMode == 1u);
+    assert(out.consumeEvent == 0u);
+    sheng_pen_scroll_on_move(&eng, &cfg, 400.0, 380.0, 8016ull, 0, 1, &out);
+    assert(out.consumeEvent == 0u && out.emitScroll == 1u && out.scrollDy == -24);
+    sheng_pen_scroll_on_hold_key_released(&eng, &cfg, 8024ull, &out);
+    assert(out.startInertiaTimer == 1u && eng.state == SHENG_SCROLL_STATE_INERTIA);
+    sheng_pen_scroll_cancel_inertia(&eng, &out);
+    assert(eng.state == SHENG_SCROLL_STATE_IDLE);
+
+    printf("[PASS] test_settings_scroll_inertia_hover_and_smooth_page\n");
+}
+
 int main() {
     test_mac_codec();
     test_kernel_diag_parser();
+    test_active_low_hall_hardware_states();
     test_status_priority_and_battery_resolver();
     test_auto_pair_debounce_and_backoff();
     test_low_battery_hysteresis();
-    printf("ALL SHENG PEN DOCK CORE TESTS PASSED (5/5)\n");
+    test_settings_config_presets_and_sanitize();
+    test_settings_key_correlator_and_keyboard_isolation();
+    test_settings_drag_bypass_classifier();
+    test_settings_scroll_tap_vs_drag_and_direction();
+    test_settings_scroll_inertia_hover_and_smooth_page();
+    printf("ALL SHENG PEN DOCK + SETTINGS CORE TESTS PASSED (11/11)\n");
     return 0;
 }
