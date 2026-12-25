@@ -322,44 +322,50 @@ static void test_sheng_pen_hid_core() {
 
 static void test_pen_stroke_state_machine() {
     penStroke::StrokeState st = {};
+    penStroke::Config cfg = {};
+    cfg.tipStrengthMin = 0u;
+    cfg.liftStrengthDropPct = 0u;
+    cfg.preAnchorStr = 0u;
+    cfg.filtMinMHz = 0u;
+    cfg.tapSlopRaw = 60u;
     constexpr uint64_t ms = 1000000ull;
 
     // 1. Hover entry (pressure = 0)
-    auto o = st.onFrame(100 * ms, 10000, 8000, 10, -5, 0, 95 * ms, true);
+    auto o = st.onFrame(100 * ms, 10000, 8000, 10, -5, 0, 95 * ms, true, 0, cfg);
     assert(o.action == penStroke::Action::Emit && o.inRange && !o.tipDown && o.pressure == 0);
 
     // 2. Contact onset with positive BLE pressure
-    o = st.onFrame(110 * ms, 10100, 8050, 12, -4, 1500, 108 * ms, true);
+    o = st.onFrame(110 * ms, 10100, 8050, 12, -4, 1500, 108 * ms, true, 0, cfg);
     assert(o.action == penStroke::Action::Emit && o.inRange && o.tipDown && o.pressure == 1500);
 
     // 3. Fast BLE cadence (< 60 ms x3) tightens maxAge from 500 ms -> 240 ms
-    st.onFrame(125 * ms, 10200, 8100, 12, -4, 2200, 122 * ms, true);
-    st.onFrame(140 * ms, 10300, 8150, 12, -4, 2400, 136 * ms, true);
-    st.onFrame(155 * ms, 10400, 8200, 12, -4, 2600, 150 * ms, true);
+    st.onFrame(125 * ms, 10200, 8100, 12, -4, 2200, 122 * ms, true, 0, cfg);
+    st.onFrame(140 * ms, 10300, 8150, 12, -4, 2400, 136 * ms, true, 0, cfg);
+    st.onFrame(155 * ms, 10400, 8200, 12, -4, 2600, 150 * ms, true, 0, cfg);
     assert(st.cadence.maxAgeNs == penStroke::pressureFastMaxAgeNs);
 
     // 4. Missed THP frame while BLE pressure is still fresh holds contact (no premature lift).
-    o = st.onMissedFrame(170 * ms, 2600, 150 * ms, true);
+    o = st.onMissedFrame(170 * ms, 2600, 150 * ms, true, cfg);
     assert(o.action == penStroke::Action::None && st.tipDown && st.inRange);
 
     // 5. Explicit zero BLE pressure closes stroke cleanly at lastContactX/Y (10400, 8200) without drift!
-    o = st.onFrame(180 * ms, 10999, 8999, 0, 0, 0, 178 * ms, true);
+    o = st.onFrame(180 * ms, 10999, 8999, 0, 0, 0, 178 * ms, true, 0, cfg);
     assert(o.action == penStroke::Action::Emit && o.inRange && !o.tipDown && o.lifting);
     assert(o.x == 10400 && o.y == 8200);
 
     // 6. Two hover misses release range cleanly.
-    o = st.onMissedFrame(190 * ms, 0, 178 * ms, true);
+    o = st.onMissedFrame(190 * ms, 0, 178 * ms, true, cfg);
     assert(o.action == penStroke::Action::None);
-    o = st.onMissedFrame(200 * ms, 0, 178 * ms, true);
+    o = st.onMissedFrame(200 * ms, 0, 178 * ms, true, cfg);
     assert(o.action == penStroke::Action::ReleaseRange && !o.inRange && !st.inRange);
 
     // 7. Edge-hold window: contact started near edge gets 300 ms limit when BLE is fresh.
     st.resetAll();
-    st.onFrame(500 * ms, 100, 100, 0, 0, 1800, 498 * ms, true);
+    st.onFrame(500 * ms, 100, 100, 0, 0, 1800, 498 * ms, true, 0, cfg);
     assert(st.edgeStarted);
-    o = st.onTimeoutTick(720 * ms, 1800, 700 * ms, true); // 220 ms > 200 ms normal, < 300 ms edge
+    o = st.onTimeoutTick(720 * ms, 1800, 700 * ms, true, cfg); // 220 ms > 200 ms normal, < 300 ms edge
     assert(o.action == penStroke::Action::None && st.inRange && st.tipDown);
-    o = st.onTimeoutTick(810 * ms, 1800, 800 * ms, true); // 310 ms >= 300 ms edge
+    o = st.onTimeoutTick(810 * ms, 1800, 800 * ms, true, cfg); // 310 ms >= 300 ms edge
     assert(o.action == penStroke::Action::ReleaseRange && !st.inRange);
 
     printf("[PASS] test_pen_stroke_state_machine\n");
@@ -368,6 +374,11 @@ static void test_pen_stroke_state_machine() {
 static void test_pen_stroke_phase18_feel() {
     penStroke::StrokeState st = {};
     penStroke::Config cfg = {};
+    cfg.tapSlopRaw = 60u;
+    cfg.tipStrengthMin = 0u;
+    cfg.liftStrengthDropPct = 0u;
+    cfg.preAnchorStr = 0u;
+    cfg.filtMinMHz = 0u;
     constexpr uint64_t ms = 1000000ull;
 
     // 1. Default hysteresis (180 down / 80 up) rejects M80p 0g hover noise 1..179.
@@ -452,6 +463,147 @@ static void test_pen_stroke_phase18_feel() {
     assert(!o.tipDown && o.pressure == 0);
 
     printf("[PASS] test_pen_stroke_phase18_feel\n");
+}
+
+static void test_pen_stroke_phase18_1_stabilization() {
+    constexpr uint64_t ms = 1000000ull;
+    constexpr uint64_t dt240 = 4167000ull; // 240 Hz
+
+    // Verify baked Phase 1.8.1 Config defaults
+    penStroke::Config defCfg = {};
+    assert(defCfg.tipDownThresh == 180u && defCfg.tipUpThresh == 80u);
+    assert(defCfg.bleStaleMs == 360u && defCfg.tapSlopRaw == 90u);
+    assert(defCfg.tipStrengthMin == 700u && defCfg.liftStrengthDropPct == 55u);
+    assert(defCfg.preAnchorStr == 850u && defCfg.filtMinMHz == 2500u && defCfg.filtBeta == 150u);
+
+    // 1. Pure-integer One-Euro filter: stationary +-80 raw (+-4pt) alternating jitter -> < 10 raw output!
+    penStroke::StrokeState st = {};
+    st.onFrame(100 * ms, 10000, 10000, 0, 0, 0, 95 * ms, true, 400, defCfg);
+    int minOutX = 30479, maxOutX = 0;
+    for (int i = 1; i <= 60; ++i) {
+        const int jitter = (i & 1) ? 80 : -80;
+        auto o = st.onFrame(100 * ms + static_cast<uint64_t>(i) * dt240,
+                            10000 + jitter, 10000 - jitter, 0, 0, 0, 95 * ms, true, 400, defCfg);
+        if (i >= 30) {
+            if (o.x < minOutX) minOutX = o.x;
+            if (o.x > maxOutX) maxOutX = o.x;
+        }
+    }
+    assert((maxOutX - minOutX) < 10);
+
+    // 2. One-Euro fast drawing stroke (2000 raw/frame ~= 24,000 pt/s): tracking lag < 3 ms (< 1500 raw behind)!
+    st.resetAll();
+    int rawPos = 5000;
+    st.onFrame(500 * ms, rawPos, 10000, 0, 0, 1200, 498 * ms, true, 1200, defCfg);
+    int lastOutX = 5000;
+    for (int i = 1; i <= 10; ++i) {
+        rawPos += 400; // 400 raw / 4.167 ms = 96,000 raw/s = 4800 pt/s fast drawing stroke
+        auto o = st.onFrame(500 * ms + static_cast<uint64_t>(i) * dt240,
+                            rawPos, 10000, 0, 0, 1200, 498 * ms + static_cast<uint64_t>(i) * dt240,
+                            true, 1200, defCfg);
+        lastOutX = o.x;
+    }
+    // 3 ms at 96,000 raw/s = 288 raw lag budget; verify output tracks tightly within < 288 raw!
+    assert(rawPos - lastOutX >= 0 && rawPos - lastOutX < 288);
+
+    // 3. Zero fly-in on fresh range entry (releaseRange resets filter cleanly).
+    auto rel = st.releaseRange(600 * ms);
+    assert(rel.action == penStroke::Action::ReleaseRange && !st.filterValid);
+    auto reenter = st.onFrame(620 * ms, 25000, 15000, 0, 0, 0, 615 * ms, true, 400, defCfg);
+    assert(reenter.x == 25000 && reenter.y == 15000);
+
+    // 4. filtMinMHz == 0 bypasses One-Euro filter cleanly.
+    penStroke::Config noFilt = defCfg;
+    noFilt.filtMinMHz = 0u;
+    auto rawJump = st.onFrame(624 * ms, 25050, 15040, 0, 0, 0, 615 * ms, true, 400, noFilt);
+    assert(rawJump.x == 25050 && rawJump.y == 15040);
+
+    // 5. Capacitive pre-anchor bridges 70 ms BLE lag + rescues fast tap even when str drops < 700 on lift!
+    st.resetAll();
+    penStroke::Config preCfg = defCfg;
+    preCfg.filtMinMHz = 0u; // exact coordinate assertions
+    // Approach in hover (str=400 -> no pre-anchor)
+    auto o = st.onFrame(1000 * ms, 10000, 10000, 0, 0, 0, 990 * ms, true, 400, preCfg);
+    assert(!st.preAnchorActive && !o.tipDown);
+    // Physical glass contact at t=1004ms (str=1150 >= 850) at (10000, 10000); BLE still 0!
+    o = st.onFrame(1004 * ms, 10000, 10000, 0, 0, 0, 990 * ms, true, 1150, preCfg);
+    assert(st.preAnchorActive && st.preAnchorX == 10000 && st.preAnchorY == 10000 && !o.tipDown);
+    // Over next 60 ms, nib flexes/wobbles +50 raw (< tapSlopRaw=90): hover stays frozen at (10000, 10000)!
+    o = st.onFrame(1040 * ms, 10045, 10030, 0, 0, 0, 990 * ms, true, 1180, preCfg);
+    assert(o.x == 10000 && o.y == 10000 && !o.tipDown);
+    // At t=1074ms (70 ms after landing), nib is ALREADY lifting (str=550 < str_min=700!) when BLE raw=900 arrives!
+    o = st.onFrame(1074 * ms, 10060, 10040, 0, 0, 900, 1072 * ms, true, 550, preCfg);
+    // Click MUST NOT be dropped, MUST land at exact t=0ms glass spot (10000, 10000), and arms streak=1!
+    assert(o.tipDown && o.pressure == 900 && o.x == 10000 && o.y == 10000);
+    assert(st.lowStrengthStreak == 1u);
+    // Next frame 4ms later while still lifting (str=400 < 55% of 1180) -> immediate 0.0 pt lift at (10000, 10000)!
+    o = st.onFrame(1078 * ms, 10120, 10090, 0, 0, 900, 1072 * ms, true, 400, preCfg);
+    assert(!o.tipDown && o.lifting && o.x == 10000 && o.y == 10000);
+
+    // 6. Fast swipe before BLE arrives (>= tapSlopRaw) slides pre-anchor forward so swipe doesn't snap back.
+    st.resetAll();
+    st.onFrame(2000 * ms, 10000, 10000, 0, 0, 0, 1990 * ms, true, 1100, preCfg);
+    assert(st.preAnchorX == 10000);
+    st.onFrame(2012 * ms, 10200, 10000, 0, 0, 0, 1990 * ms, true, 1150, preCfg); // moved +200 >= 90
+    assert(st.preAnchorX == 10200);
+    o = st.onFrame(2020 * ms, 10210, 10000, 0, 0, 1200, 2018 * ms, true, 1150, preCfg);
+    assert(o.tipDown && o.x == 10200);
+
+    // 7. preAnchorStr == 0 bypasses pre-anchor cleanly; pure hover (< str_min) still blocked.
+    st.resetAll();
+    penStroke::Config noPreCfg = preCfg;
+    noPreCfg.preAnchorStr = 0u;
+    st.onFrame(2500 * ms, 10000, 10000, 0, 0, 0, 2490 * ms, true, 1150, noPreCfg);
+    assert(!st.preAnchorActive);
+    o = st.onFrame(2520 * ms, 10050, 10000, 0, 0, 900, 2518 * ms, true, 550, noPreCfg);
+    assert(!o.tipDown); // without pre-anchor, str=550 < 700 blocks onset
+
+    // 8. LOW-1 fix: handleAbsence simultaneous lift + range-release preserves out.lifting == true.
+    st.resetAll();
+    st.onFrame(3000 * ms, 12000, 9000, 0, 0, 1500, 2998 * ms, true, 1200, preCfg);
+    assert(st.tipDown && st.inRange);
+    // 110 ms after last coord (>= hoverPositionAgeNs=100ms) with BLE raw=0 -> lifts AND releases range!
+    o = st.onTimeoutTick(3110 * ms, 0, 3108 * ms, true, preCfg);
+    assert(o.action == penStroke::Action::ReleaseRange && !o.inRange && !o.tipDown && o.lifting);
+    assert(o.x == 12000 && o.y == 9000);
+
+    // 9. tipUpThresh > tipDownThresh clamping & tapSlopRaw == 0 bypass.
+    penStroke::Config clampCfg = preCfg;
+    clampCfg.tipDownThresh = 150u;
+    clampCfg.tipUpThresh = 300u;
+    clampCfg.tapSlopRaw = 0u;
+    assert(clampCfg.effectiveTipUp() == 150u);
+    st.resetAll();
+    o = st.onFrame(4000 * ms, 8000, 8000, 0, 0, 200, 3998 * ms, true, 1100, clampCfg);
+    assert(o.tipDown && !st.dragLatched);
+    o = st.onFrame(4004 * ms, 8005, 8003, 0, 0, 200, 3998 * ms, true, 1100, clampCfg);
+    assert(o.tipDown && o.x == 8005 && o.y == 8003);
+
+    // 10. ShengPenHidCore 4-phase hover_move=0 vs hover_move=1 dispatch planner.
+    // hover_move=0: mid-air hover -> 0 events
+    auto pl = sheng_pen_hid_plan_dispatch(0, 1, 0, 0, 0);
+    assert(pl.count == 0u);
+    // hover_move=0: contact onset from !prevInRange -> 2 steps: (prox-enter) + (touch-down)
+    pl = sheng_pen_hid_plan_dispatch(0, 1, 1, 0, 0);
+    assert(pl.count == 2u && pl.steps[0].in_range == 1u && pl.steps[0].touch == 0u &&
+           pl.steps[1].in_range == 1u && pl.steps[1].touch == 1u);
+    // hover_move=0: active drag -> 1 step (in_range=1, touch=1)
+    pl = sheng_pen_hid_plan_dispatch(0, 1, 1, 1, 1);
+    assert(pl.count == 1u && pl.steps[0].in_range == 1u && pl.steps[0].touch == 1u);
+    // hover_move=0: lift-off -> 2 steps: (touch-up) + (prox-exit)
+    pl = sheng_pen_hid_plan_dispatch(0, 1, 0, 1, 1);
+    assert(pl.count == 2u && pl.steps[0].in_range == 1u && pl.steps[0].touch == 0u &&
+           pl.steps[1].in_range == 0u && pl.steps[1].touch == 0u);
+    // hover_move=0: live sysctl flip 1->0 while hovering -> 1 clean prox-exit step
+    pl = sheng_pen_hid_plan_dispatch(0, 1, 0, 1, 0);
+    assert(pl.count == 1u && pl.steps[0].in_range == 0u && pl.steps[0].touch == 0u);
+    // hover_move=1: hover -> 1 step (in_range=1, touch=0); idle -> 0 steps
+    pl = sheng_pen_hid_plan_dispatch(1, 1, 0, 0, 0);
+    assert(pl.count == 1u && pl.steps[0].in_range == 1u && pl.steps[0].touch == 0u);
+    pl = sheng_pen_hid_plan_dispatch(1, 0, 0, 0, 0);
+    assert(pl.count == 0u);
+
+    printf("[PASS] test_pen_stroke_phase18_1_stabilization\n");
 }
 
 static void make_glink_reply(uint8_t out[24], uint32_t prop, uint32_t val, int32_t result) {
@@ -633,8 +785,9 @@ int main() {
     test_sheng_pen_hid_core();
     test_pen_stroke_state_machine();
     test_pen_stroke_phase18_feel();
+    test_pen_stroke_phase18_1_stabilization();
     test_sheng_pen_power();
     test_pen_hid_descriptor();
-    printf("ALL STYLUS M80P HOST TESTS PASSED (9/9)\n");
+    printf("ALL STYLUS M80P HOST TESTS PASSED (10/10)\n");
     return 0;
 }

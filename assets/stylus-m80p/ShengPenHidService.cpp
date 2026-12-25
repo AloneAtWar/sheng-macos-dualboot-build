@@ -41,6 +41,7 @@ extern volatile uint32_t sheng_pen_pscale __attribute__((weak_import));
 extern volatile uint32_t sheng_pen_tilt_scale __attribute__((weak_import));
 extern volatile uint32_t sheng_pen_pmax __attribute__((weak_import));
 extern volatile uint32_t sheng_pen_barrel_btns __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_hover_move __attribute__((weak_import));
 }
 
 class ShengPenHidService;
@@ -66,7 +67,7 @@ class ShengPenHidService : public IOHIDEventService {
     OSArray *usagePairs = nullptr;
 
     unsigned penMode = 4u;      // 4 = Stylus collection+child, 5 = Finger parent+Stylus child, 6 = flat Stylus
-    unsigned pressureMax = 8191u;
+    unsigned pressureMax = 4095u;
     unsigned tiltScale = SHENG_PEN_TILT_SCALE_S16;
     unsigned pressureScale = SHENG_PEN_PRESSURE_SCALE_U16;
     char displayUuidStr[37] = {};
@@ -270,6 +271,79 @@ class ShengPenHidService : public IOHIDEventService {
         return self->dispatchSample(*s);
     }
 
+    IOReturn dispatchSingleStep(uint64_t ts, bool stepInRange, bool stepTouch,
+                                IOFixed fx, IOFixed fy, uint32_t buttons,
+                                int32_t curPressure, int32_t curTiltX, int32_t curTiltY,
+                                uint32_t curPscale, uint32_t curTscale) {
+        const bool posChanged = (fx != prevX || fy != prevY);
+        const bool attrChanged = (buttons != prevButtons || curPressure != prevPressure ||
+                                  curTiltX != prevTiltX || curTiltY != prevTiltY);
+        uint32_t eventMask = sheng_pen_hid_event_mask(
+            stepInRange ? 1 : 0, prevInRange ? 1 : 0,
+            stepTouch ? 1 : 0, prevTouch ? 1 : 0,
+            posChanged ? 1 : 0, attrChanged ? 1 : 0);
+        if (!eventMask && stepInRange) {
+            eventMask = SHENG_HID_DIG_EVENT_POSITION;
+        }
+
+        IOHIDEvent *root = nullptr;
+        if (penMode == 6u) {
+            // Mode 6 (A/B): Flat single Stylus IOHIDEvent (collection=0).
+            root = buildDigitizerEvent(ts, 1u, SHENG_HID_TRANSDUCER_TYPE_STYLUS, 1,
+                                       stepInRange, stepTouch, buttons, fx, fy, curPressure, curTiltX, curTiltY,
+                                       eventMask, false, curPscale, curTscale);
+        } else if (penMode == 5u) {
+            // Mode 5 (A/B): Exact Apple IOHIDEventDriver::handleDigitizerCollectionReport
+            // framing — Finger (2) collection parent + Stylus (0) child with full pressure/tilt.
+            root = buildDigitizerEvent(ts, 0u, SHENG_HID_TRANSDUCER_TYPE_FINGER, 2,
+                                       stepInRange, stepTouch, buttons, fx, fy, 0, 0, 0,
+                                       eventMask, true, curPscale, curTscale);
+            if (root) {
+                IOHIDEvent *child = buildDigitizerEvent(ts, 1u, SHENG_HID_TRANSDUCER_TYPE_STYLUS, 1,
+                                                        stepInRange, stepTouch, buttons, fx, fy, curPressure, curTiltX, curTiltY,
+                                                        eventMask, false, curPscale, curTscale);
+                if (!child) {
+                    root->release();
+                    return kIOReturnNoMemory;
+                }
+                sheng_iohid_event_append_child(root, child);
+                child->release();
+            }
+        } else {
+            // Mode 4 (Primary): Collection parent (Stylus, collection=1) + Stylus child
+            // (collection=0), carrying full pressure and independent TiltX/TiltY on both.
+            root = buildDigitizerEvent(ts, 0u, SHENG_HID_TRANSDUCER_TYPE_STYLUS, 1,
+                                       stepInRange, stepTouch, buttons, fx, fy, curPressure, curTiltX, curTiltY,
+                                       eventMask, true, curPscale, curTscale);
+            if (root) {
+                IOHIDEvent *child = buildDigitizerEvent(ts, 1u, SHENG_HID_TRANSDUCER_TYPE_STYLUS, 1,
+                                                        stepInRange, stepTouch, buttons, fx, fy, curPressure, curTiltX, curTiltY,
+                                                        eventMask, false, curPscale, curTscale);
+                if (!child) {
+                    root->release();
+                    return kIOReturnNoMemory;
+                }
+                sheng_iohid_event_append_child(root, child);
+                child->release();
+            }
+        }
+
+        if (!root) return kIOReturnNoMemory;
+        dispatchEvent(root, 0u);
+        root->release();
+
+        prevInRange = stepInRange;
+        prevTouch = stepTouch;
+        prevX = fx;
+        prevY = fy;
+        prevButtons = buttons;
+        prevPressure = curPressure;
+        prevTiltX = curTiltX;
+        prevTiltY = curTiltY;
+        __atomic_add_fetch(&gPenHidEventCount, 1u, __ATOMIC_RELAXED);
+        return kIOReturnSuccess;
+    }
+
     IOReturn dispatchSample(const ShengPenSample &s) {
         uint32_t curPmax = pressureMax;
         if (&sheng_pen_pmax) {
@@ -290,108 +364,63 @@ class ShengPenHidService : public IOHIDEventService {
         if (&sheng_pen_barrel_btns) {
             curBarrelBtns = __atomic_load_n(&sheng_pen_barrel_btns, __ATOMIC_RELAXED) ? 1u : 0u;
         }
+        uint32_t curHoverMove = 0u;
+        if (&sheng_pen_hover_move) {
+            curHoverMove = __atomic_load_n(&sheng_pen_hover_move, __ATOMIC_RELAXED) ? 1u : 0u;
+        }
 
         const bool inRange = (s.flags & 1u) != 0u;
         const bool touch = inRange && ((s.flags & 2u) != 0u) && s.pressure > 0u;
-        const uint32_t buttons = inRange
-            ? sheng_pen_hid_button_mask_ex(s.flags, touch ? 1 : 0, curBarrelBtns)
-            : 0u;
+        const ShengPenHidPlan plan = sheng_pen_hid_plan_dispatch(
+            curHoverMove ? 1 : 0,
+            inRange ? 1 : 0,
+            touch ? 1 : 0,
+            prevInRange ? 1 : 0,
+            prevTouch ? 1 : 0);
+        if (plan.count == 0u) {
+            return kIOReturnSuccess;
+        }
+
         const IOFixed fx = sheng_pen_scale_axis_fixed(s.x, SHENG_PEN_RAW_X_MAX);
         const IOFixed fy = sheng_pen_scale_axis_fixed(s.y, SHENG_PEN_RAW_Y_MAX);
-        const int32_t curPressure = touch
+        const int32_t scaledPressure = touch
             ? ((curPscale == SHENG_PEN_PRESSURE_SCALE_U16)
                    ? (int32_t)sheng_pen_scale_pressure_u16(s.pressure, curPmax)
                    : (int32_t)sheng_pen_scale_pressure_fixed(s.pressure, curPmax))
             : 0;
-        const int32_t curTiltX = inRange
+        const int32_t scaledTiltX = inRange
             ? ((curTscale == SHENG_PEN_TILT_SCALE_S16)
                    ? (int32_t)sheng_pen_scale_tilt_s16(s.tx)
                    : (int32_t)sheng_pen_scale_tilt_fixed(s.tx, curTscale))
             : 0;
-        const int32_t curTiltY = inRange
+        const int32_t scaledTiltY = inRange
             ? ((curTscale == SHENG_PEN_TILT_SCALE_S16)
                    ? (int32_t)sheng_pen_scale_tilt_s16(s.ty)
                    : (int32_t)sheng_pen_scale_tilt_fixed(s.ty, curTscale))
             : 0;
 
-        if (!inRange && !prevInRange) {
-            return kIOReturnSuccess;
+        const uint64_t baseTs = mach_absolute_time();
+        for (uint8_t idx = 0u; idx < plan.count; ++idx) {
+            const bool stepInRange = plan.steps[idx].in_range != 0u;
+            const bool stepTouch = plan.steps[idx].touch != 0u;
+            const uint32_t stepButtons = stepInRange
+                ? sheng_pen_hid_button_mask_ex(s.flags, stepTouch ? 1 : 0, curBarrelBtns)
+                : 0u;
+            const int32_t stepPressure = stepTouch ? scaledPressure : 0;
+            const int32_t stepTiltX = stepInRange ? scaledTiltX : 0;
+            const int32_t stepTiltY = stepInRange ? scaledTiltY : 0;
+            const IOReturn rc = dispatchSingleStep(baseTs + idx, stepInRange, stepTouch,
+                                                   fx, fy, stepButtons, stepPressure,
+                                                   stepTiltX, stepTiltY, curPscale, curTscale);
+            if (rc != kIOReturnSuccess) return rc;
         }
-
-        const bool posChanged = (fx != prevX || fy != prevY);
-        const bool attrChanged = (buttons != prevButtons || curPressure != prevPressure ||
-                                  curTiltX != prevTiltX || curTiltY != prevTiltY);
-        uint32_t eventMask = sheng_pen_hid_event_mask(
-            inRange ? 1 : 0, prevInRange ? 1 : 0,
-            touch ? 1 : 0, prevTouch ? 1 : 0,
-            posChanged ? 1 : 0, attrChanged ? 1 : 0);
-        if (!eventMask && inRange) {
-            eventMask = SHENG_HID_DIG_EVENT_POSITION;
-        }
-
-        const uint64_t ts = mach_absolute_time();
-        IOHIDEvent *root = nullptr;
-        if (penMode == 6u) {
-            // Mode 6 (A/B): Flat single Stylus IOHIDEvent (collection=0).
-            root = buildDigitizerEvent(ts, 1u, SHENG_HID_TRANSDUCER_TYPE_STYLUS, 1,
-                                       inRange, touch, buttons, fx, fy, curPressure, curTiltX, curTiltY,
-                                       eventMask, false, curPscale, curTscale);
-        } else if (penMode == 5u) {
-            // Mode 5 (A/B): Exact Apple IOHIDEventDriver::handleDigitizerCollectionReport
-            // framing — Finger (2) collection parent + Stylus (0) child with full pressure/tilt.
-            root = buildDigitizerEvent(ts, 0u, SHENG_HID_TRANSDUCER_TYPE_FINGER, 2,
-                                       inRange, touch, buttons, fx, fy, 0, 0, 0,
-                                       eventMask, true, curPscale, curTscale);
-            if (root) {
-                IOHIDEvent *child = buildDigitizerEvent(ts, 1u, SHENG_HID_TRANSDUCER_TYPE_STYLUS, 1,
-                                                        inRange, touch, buttons, fx, fy, curPressure, curTiltX, curTiltY,
-                                                        eventMask, false, curPscale, curTscale);
-                if (!child) {
-                    root->release();
-                    return kIOReturnNoMemory;
-                }
-                sheng_iohid_event_append_child(root, child);
-                child->release();
-            }
-        } else {
-            // Mode 4 (Primary): Collection parent (Stylus, collection=1) + Stylus child
-            // (collection=0), carrying full pressure and independent TiltX/TiltY on both.
-            root = buildDigitizerEvent(ts, 0u, SHENG_HID_TRANSDUCER_TYPE_STYLUS, 1,
-                                       inRange, touch, buttons, fx, fy, curPressure, curTiltX, curTiltY,
-                                       eventMask, true, curPscale, curTscale);
-            if (root) {
-                IOHIDEvent *child = buildDigitizerEvent(ts, 1u, SHENG_HID_TRANSDUCER_TYPE_STYLUS, 1,
-                                                        inRange, touch, buttons, fx, fy, curPressure, curTiltX, curTiltY,
-                                                        eventMask, false, curPscale, curTscale);
-                if (!child) {
-                    root->release();
-                    return kIOReturnNoMemory;
-                }
-                sheng_iohid_event_append_child(root, child);
-                child->release();
-            }
-        }
-
-        if (!root) return kIOReturnNoMemory;
-        dispatchEvent(root, 0u);
-        root->release();
-
-        prevInRange = inRange;
-        prevTouch = touch;
-        prevX = fx;
-        prevY = fy;
-        prevButtons = buttons;
-        prevPressure = curPressure;
-        prevTiltX = curTiltX;
-        prevTiltY = curTiltY;
-        __atomic_add_fetch(&gPenHidEventCount, 1u, __ATOMIC_RELAXED);
         return kIOReturnSuccess;
     }
 
 public:
     void configure(unsigned mode, unsigned pmax, unsigned tscale, unsigned pscale) {
         penMode = (mode >= 4u && mode <= 6u) ? mode : 4u;
-        pressureMax = (pmax >= 256u && pmax <= 65535u) ? pmax : 8191u;
+        pressureMax = (pmax >= 256u && pmax <= 65535u) ? pmax : 4095u;
         tiltScale = (tscale <= SHENG_PEN_TILT_SCALE_S16) ? tscale : SHENG_PEN_TILT_SCALE_S16;
         pressureScale = (pscale <= SHENG_PEN_PRESSURE_SCALE_U16) ? pscale : SHENG_PEN_PRESSURE_SCALE_U16;
         if (&sheng_pen_pmax) __atomic_store_n(&sheng_pen_pmax, pressureMax, __ATOMIC_RELEASE);
