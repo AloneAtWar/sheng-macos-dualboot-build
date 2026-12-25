@@ -432,23 +432,79 @@ static void test_settings_config_presets_and_sanitize() {
     assert(sheng_pen_bundle_in_csv(cfg.bypassBundles, "com.apple.freeform") == 1);
     assert(sheng_pen_bundle_in_csv(cfg.bypassBundles, "com.apple.Safari") == 0);
 
-    // Tablet browse preset (10 pt drag threshold)
-    sheng_pen_config_apply_preset(&cfg, SHENG_PRESET_TABLET_BROWSE);
+    // Tablet browse preset (10 pt drag threshold; lower=SCROLL_DOWN, upper=SCROLL_UP, focus=FOCUS_SMART)
+    sheng_pen_preset_tablet(&cfg);
     assert(cfg.scrollMode == SHENG_SCROLL_SMART_GLOBAL);
+    assert(cfg.naturalScroll == 1u && cfg.inertiaEnabled == 1u);
+    assert(cfg.scrollSensitivity == 1.2);
     assert(cfg.dragThresholdPx == 10.0);
-    assert(cfg.lowerKeyAction == SHENG_BTN_RIGHT_CLICK);
-    assert(cfg.upperKeyAction == SHENG_BTN_BROWSER_BACK);
-    assert(cfg.focusKeyAction == SHENG_BTN_SCREENSHOT);
+    assert(cfg.lowerKeyAction == SHENG_BTN_SCROLL_DOWN);
+    assert(cfg.upperKeyAction == SHENG_BTN_SCROLL_UP);
+    assert(cfg.focusKeyAction == SHENG_BTN_FOCUS_SMART);
+    assert(sheng_pen_config_is_drawing_mode(&cfg) == 0);
     assert(sheng_pen_config_needs_event_tap(&cfg) == 1);
 
-    // Creative preset
+    // Apply preset enum delegates identically
+    sheng_pen_config_init_default(&cfg);
+    sheng_pen_config_apply_preset(&cfg, SHENG_PRESET_TABLET_BROWSE);
+    assert(cfg.scrollMode == SHENG_SCROLL_SMART_GLOBAL && cfg.dragThresholdPx == 10.0);
+    assert(cfg.lowerKeyAction == SHENG_BTN_SCROLL_DOWN);
+    assert(cfg.upperKeyAction == SHENG_BTN_SCROLL_UP);
+    assert(cfg.focusKeyAction == SHENG_BTN_FOCUS_SMART);
+
+    // Drawing / creative preset (scrollMode=OFF; lower=UNDO, upper=REDO, focus=FOCUS_SMART)
+    sheng_pen_preset_drawing(&cfg);
+    assert(cfg.scrollMode == SHENG_SCROLL_OFF);
+    assert(cfg.lowerKeyAction == SHENG_BTN_UNDO);
+    assert(cfg.upperKeyAction == SHENG_BTN_REDO);
+    assert(cfg.focusKeyAction == SHENG_BTN_FOCUS_SMART);
+    assert(sheng_pen_config_is_drawing_mode(&cfg) == 1);
+    assert(sheng_pen_config_has_hold_scroll_button(&cfg) == 0);
+    assert(sheng_pen_config_needs_event_tap(&cfg) == 1);
+
+    sheng_pen_config_init_default(&cfg);
     sheng_pen_config_apply_preset(&cfg, SHENG_PRESET_CREATIVE);
-    assert(cfg.scrollMode == SHENG_SCROLL_HOLD_BUTTON);
-    assert(cfg.dragThresholdPx == 10.0);
-    assert(cfg.lowerKeyAction == SHENG_BTN_HOLD_SCROLL);
-    assert(cfg.upperKeyAction == SHENG_BTN_UNDO);
-    assert(cfg.focusKeyAction == SHENG_BTN_REDO);
-    assert(sheng_pen_config_has_hold_scroll_button(&cfg) == 1);
+    assert(cfg.scrollMode == SHENG_SCROLL_OFF);
+    assert(cfg.lowerKeyAction == SHENG_BTN_UNDO);
+    assert(cfg.upperKeyAction == SHENG_BTN_REDO);
+    assert(cfg.focusKeyAction == SHENG_BTN_FOCUS_SMART);
+
+    // Toggle Tablet <-> Drawing helper
+    assert(sheng_pen_config_toggle_tablet_drawing(&cfg) == 1); // Drawing -> Tablet
+    assert(cfg.scrollMode == SHENG_SCROLL_SMART_GLOBAL && cfg.lowerKeyAction == SHENG_BTN_SCROLL_DOWN);
+    assert(cfg.upperKeyAction == SHENG_BTN_SCROLL_UP && cfg.focusKeyAction == SHENG_BTN_FOCUS_SMART);
+    assert(sheng_pen_config_toggle_tablet_drawing(&cfg) == 0); // Tablet -> Drawing
+    assert(cfg.scrollMode == SHENG_SCROLL_OFF && cfg.lowerKeyAction == SHENG_BTN_UNDO);
+    assert(cfg.upperKeyAction == SHENG_BTN_REDO && cfg.focusKeyAction == SHENG_BTN_FOCUS_SMART);
+    // From native default -> switches to Drawing first, then Tablet
+    sheng_pen_config_init_default(&cfg);
+    assert(sheng_pen_config_is_drawing_mode(&cfg) == 0);
+    assert(sheng_pen_config_toggle_tablet_drawing(&cfg) == 0);
+    assert(sheng_pen_config_is_drawing_mode(&cfg) == 1);
+    assert(sheng_pen_config_toggle_tablet_drawing(&cfg) == 1);
+    assert(cfg.scrollMode == SHENG_SCROLL_SMART_GLOBAL);
+
+    // Backwards-compatible enum numbering & needs_event_tap for new actions
+    assert((int)SHENG_BTN_NATIVE == 0 && (int)SHENG_BTN_UNDO == 3 && (int)SHENG_BTN_REDO == 4);
+    assert((int)SHENG_BTN_SCREENSHOT == 5 && (int)SHENG_BTN_DISABLED == 11);
+    assert((int)SHENG_BTN_SCROLL_DOWN == 12 && (int)SHENG_BTN_SCROLL_UP == 13);
+    assert((int)SHENG_BTN_FOCUS_SMART == 14);
+    assert((int)SHENG_BTN_ACTION_COUNT == 15 && (int)SHENG_BTN_COUNT == 15);
+    assert(sheng_pen_sanitize_action(12) == SHENG_BTN_SCROLL_DOWN);
+    assert(sheng_pen_sanitize_action(13) == SHENG_BTN_SCROLL_UP);
+    assert(sheng_pen_sanitize_action(14) == SHENG_BTN_FOCUS_SMART);
+    assert(sheng_pen_sanitize_action(15) == SHENG_BTN_NATIVE);
+
+    sheng_pen_config_init_default(&cfg);
+    cfg.lowerKeyAction = SHENG_BTN_SCROLL_DOWN;
+    assert(sheng_pen_config_needs_event_tap(&cfg) == 1);
+    cfg.lowerKeyAction = SHENG_BTN_NATIVE;
+    cfg.upperKeyAction = SHENG_BTN_SCROLL_UP;
+    assert(sheng_pen_config_needs_event_tap(&cfg) == 1);
+    cfg.upperKeyAction = SHENG_BTN_NATIVE;
+    cfg.focusKeyAction = SHENG_BTN_REDO;
+    assert(sheng_pen_config_needs_event_tap(&cfg) == 1);
+    cfg.focusKeyAction = SHENG_BTN_FOCUS_SMART;
     assert(sheng_pen_config_needs_event_tap(&cfg) == 1);
 
     // Default preset restores zero-overhead native state & 10 pt threshold
@@ -961,6 +1017,268 @@ static void test_v21_double_click_tracker() {
     printf("[PASS] test_v21_double_click_tracker\n");
 }
 
+static void test_v22_button_scroll_glide_animator() {
+    ShengPenButtonGlide g;
+    sheng_pen_btn_glide_init(&g);
+    ShengPenButtonGlideOutput out;
+
+    // 1. SCROLL_DOWN: balanced BEGAN -> CHANGED+ -> ENDED (0), exact total = -360 pt
+    sheng_pen_btn_glide_start(&g, 1, 1000ull, &out);
+    assert(out.startTimer == 1u && out.emitCancelPrev == 0u && g.active == 1u);
+
+    int beganCount = 0, changedCount = 0, endedCount = 0;
+    int32_t totalDy = 0;
+    uint64_t t = 1000ull;
+    for (int i = 0; i < 64 && g.active; ++i) {
+        t += SHENG_PEN_BTN_GLIDE_STEP_MS;
+        sheng_pen_btn_glide_tick(&g, t, &out);
+        if (out.emitScroll) {
+            if (out.scrollPhase == SHENG_SCROLL_PHASE_BEGAN) {
+                assert(beganCount == 0 && changedCount == 0 && endedCount == 0);
+                assert(out.scrollDy < 0);
+                beganCount++;
+            } else if (out.scrollPhase == SHENG_SCROLL_PHASE_CHANGED) {
+                assert(beganCount == 1 && endedCount == 0);
+                assert(out.scrollDy < 0);
+                changedCount++;
+            } else if (out.scrollPhase == SHENG_SCROLL_PHASE_ENDED) {
+                assert(beganCount == 1 && endedCount == 0);
+                assert(out.scrollDy == 0 && out.stopTimer == 1u);
+                endedCount++;
+            } else {
+                assert(false && "unexpected scroll phase during normal glide");
+            }
+            totalDy += out.scrollDy;
+        }
+    }
+    assert(g.active == 0u && g.phaseOpen == 0u);
+    assert(beganCount == 1 && changedCount > 5 && endedCount == 1);
+    assert(totalDy == -(int32_t)SHENG_PEN_BTN_GLIDE_TOTAL_PT); // exact -360 pt
+
+    // 2. SCROLL_UP: balanced BEGAN -> CHANGED+ -> ENDED (0), exact total = +360 pt
+    sheng_pen_btn_glide_start(&g, 0, 2000ull, &out);
+    assert(out.startTimer == 1u && out.emitCancelPrev == 0u);
+    beganCount = changedCount = endedCount = 0;
+    totalDy = 0;
+    t = 2000ull;
+    for (int i = 0; i < 64 && g.active; ++i) {
+        t += SHENG_PEN_BTN_GLIDE_STEP_MS;
+        sheng_pen_btn_glide_tick(&g, t, &out);
+        if (out.emitScroll) {
+            if (out.scrollPhase == SHENG_SCROLL_PHASE_BEGAN) { assert(out.scrollDy > 0); beganCount++; }
+            else if (out.scrollPhase == SHENG_SCROLL_PHASE_CHANGED) { assert(out.scrollDy > 0); changedCount++; }
+            else if (out.scrollPhase == SHENG_SCROLL_PHASE_ENDED) { assert(out.scrollDy == 0); endedCount++; }
+            totalDy += out.scrollDy;
+        }
+    }
+    assert(g.active == 0u && g.phaseOpen == 0u && beganCount == 1 && endedCount == 1);
+    assert(totalDy == (int32_t)SHENG_PEN_BTN_GLIDE_TOTAL_PT); // exact +360 pt
+
+    // 3. Preemption mid-glide emits CANCELLED for previous glide, then fresh glide completes cleanly
+    sheng_pen_btn_glide_start(&g, 1, 3000ull, &out);
+    sheng_pen_btn_glide_tick(&g, 3008ull, &out);
+    assert(out.scrollPhase == SHENG_SCROLL_PHASE_BEGAN && g.phaseOpen == 1u);
+    sheng_pen_btn_glide_start(&g, 0, 3016ull, &out);
+    assert(out.emitCancelPrev == 1u && out.prevClosePhase == SHENG_SCROLL_PHASE_CANCELLED);
+    assert(g.active == 1u && g.phaseOpen == 0u && g.emittedDy == 0);
+    // Cancel before any tick on the new glide -> NO unmatched CANCELLED!
+    sheng_pen_btn_glide_cancel(&g, &out);
+    assert(out.stopTimer == 1u && out.emitScroll == 0u && g.active == 0u && g.phaseOpen == 0u);
+
+    // 4. Explicit cancel while phaseOpen==1 emits CANCELLED (0)
+    sheng_pen_btn_glide_start(&g, 1, 4000ull, &out);
+    sheng_pen_btn_glide_tick(&g, 4008ull, &out);
+    assert(g.phaseOpen == 1u);
+    sheng_pen_btn_glide_cancel(&g, &out);
+    assert(out.stopTimer == 1u && out.emitScroll == 1u && out.scrollDy == 0);
+    assert(out.scrollPhase == SHENG_SCROLL_PHASE_CANCELLED && g.active == 0u && g.phaseOpen == 0u);
+
+    // 5. Huge single time jump still stays balanced (tick 1: BEGAN -360, tick 2: ENDED 0)
+    sheng_pen_btn_glide_start(&g, 1, 5000ull, &out);
+    sheng_pen_btn_glide_tick(&g, 5500ull, &out);
+    assert(out.emitScroll == 1u && out.scrollDy == -360 && out.scrollPhase == SHENG_SCROLL_PHASE_BEGAN);
+    assert(g.active == 1u && g.phaseOpen == 1u);
+    sheng_pen_btn_glide_tick(&g, 5508ull, &out);
+    assert(out.emitScroll == 1u && out.scrollDy == 0 && out.scrollPhase == SHENG_SCROLL_PHASE_ENDED);
+    assert(out.stopTimer == 1u && g.active == 0u && g.phaseOpen == 0u);
+
+    printf("[PASS] test_v22_button_scroll_glide_animator\n");
+}
+
+static void test_v22_focus_key_short_long_press_and_reset() {
+    ShengPenFocusPress fp;
+    sheng_pen_focus_press_init(&fp);
+    ShengPenFocusPressOutput out;
+
+    // 1. Short press (< 450 ms) with auto-repeat ignored -> TOGGLE_MODE on KeyUp
+    sheng_pen_focus_press_on_down(&fp, 0, 1000ull, &out);
+    assert(out.startTimer == 1u && out.action == SHENG_FOCUS_ACT_NONE);
+    assert(fp.active == 1u && fp.longFired == 0u);
+    const uint64_t gen1 = out.timerGeneration;
+
+    // Auto-repeat KeyDown while active MUST be ignored without restarting timer
+    sheng_pen_focus_press_on_down(&fp, 1, 1200ull, &out);
+    assert(out.startTimer == 0u && out.action == SHENG_FOCUS_ACT_NONE && fp.generation == gen1);
+
+    // Duplicate non-repeat KeyDown while active MUST also be ignored
+    sheng_pen_focus_press_on_down(&fp, 0, 1220ull, &out);
+    assert(out.startTimer == 0u && out.action == SHENG_FOCUS_ACT_NONE && fp.generation == gen1);
+
+    // KeyUp at 1449 ms (449 ms < 450 ms) -> cancel timer & toggle mode!
+    sheng_pen_focus_press_on_up(&fp, 1449ull, &out);
+    assert(out.cancelTimer == 1u && out.action == SHENG_FOCUS_ACT_TOGGLE_MODE);
+    assert(fp.active == 0u && fp.longFired == 0u);
+
+    // Stale timer callback from gen1 MUST NOT fire screenshot!
+    sheng_pen_focus_press_on_timer(&fp, gen1, &out);
+    assert(out.action == SHENG_FOCUS_ACT_NONE);
+
+    // 2. Long press (>= 450 ms): timer fires SCREENSHOT immediately; KeyUp clears without toggling!
+    sheng_pen_focus_press_on_down(&fp, 0, 2000ull, &out);
+    assert(out.startTimer == 1u && fp.active == 1u);
+    const uint64_t gen2 = out.timerGeneration;
+
+    // Timer reaches 450 ms while held -> fires SCREENSHOT immediately!
+    sheng_pen_focus_press_on_timer(&fp, gen2, &out);
+    assert(out.action == SHENG_FOCUS_ACT_SCREENSHOT && fp.longFired == 1u && fp.active == 1u);
+
+    // Duplicate timer fire for same generation -> ignored
+    sheng_pen_focus_press_on_timer(&fp, gen2, &out);
+    assert(out.action == SHENG_FOCUS_ACT_NONE);
+
+    // Auto-repeat after long press fired -> ignored
+    sheng_pen_focus_press_on_down(&fp, 1, 2600ull, &out);
+    assert(out.startTimer == 0u && out.action == SHENG_FOCUS_ACT_NONE);
+
+    // KeyUp at 2750 ms -> MUST NOT toggle mode, just clears state cleanly
+    sheng_pen_focus_press_on_up(&fp, 2750ull, &out);
+    assert(out.cancelTimer == 1u && out.action == SHENG_FOCUS_ACT_NONE);
+    assert(fp.active == 0u && fp.longFired == 0u);
+
+    // 3. Delayed timer race: held >= 450 ms and KeyUp arrives before timer callback
+    sheng_pen_focus_press_on_down(&fp, 0, 3000ull, &out);
+    const uint64_t gen3 = out.timerGeneration;
+    sheng_pen_focus_press_on_up(&fp, 3450ull, &out); // exact 450 ms threshold -> SCREENSHOT
+    assert(out.cancelTimer == 1u && out.action == SHENG_FOCUS_ACT_SCREENSHOT);
+    assert(fp.active == 0u);
+    // Late timer callback MUST NOT double-fire!
+    sheng_pen_focus_press_on_timer(&fp, gen3, &out);
+    assert(out.action == SHENG_FOCUS_ACT_NONE);
+
+    // 4. Tap timeout / disable / quit reset cancels timer cleanly with zero dangling state
+    sheng_pen_focus_press_on_down(&fp, 0, 4000ull, &out);
+    const uint64_t gen4 = out.timerGeneration;
+    assert(fp.active == 1u);
+    sheng_pen_focus_press_reset(&fp, &out);
+    assert(out.cancelTimer == 1u && out.action == SHENG_FOCUS_ACT_NONE);
+    assert(fp.active == 0u && fp.longFired == 0u);
+    sheng_pen_focus_press_on_timer(&fp, gen4, &out);
+    assert(out.action == SHENG_FOCUS_ACT_NONE);
+    sheng_pen_focus_press_on_up(&fp, 4100ull, &out);
+    assert(out.action == SHENG_FOCUS_ACT_NONE && out.cancelTimer == 0u);
+
+    // 5. Correlator cleanly matches Focus key 0x6E (KeyDown + auto-repeat + KeyUp) without hijacking keyboard
+    ShengPenKeyCorrelator corr;
+    sheng_pen_key_correlator_init(&corr);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_FOCUS, 1, 0, 5000ull) == 0);
+    sheng_pen_key_correlator_record_hid(&corr, SHENG_PEN_KEY_FOCUS, 1, 5100ull);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_FOCUS, 1, 0, 5120ull) == 1);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_FOCUS, 1, 1, 5500ull) == 1);
+    sheng_pen_key_correlator_record_hid(&corr, SHENG_PEN_KEY_FOCUS, 0, 5600ull);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_FOCUS, 0, 0, 5610ull) == 1);
+    assert(corr.cgInterceptedActive[SHENG_PEN_KEY_FOCUS] == 0u);
+
+    printf("[PASS] test_v22_focus_key_short_long_press_and_reset\n");
+}
+
+static void test_v22_sysctl_allowlist_and_sanitizer() {
+    ShengPenKernelSysctlId id = SHENG_SYSCTL_NONE;
+    int32_t clamped = 0;
+    char buf[96];
+
+    // 1. Valid allowlisted keys & boundary values
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_hover_move", 0, &id, &clamped) == 1);
+    assert(id == SHENG_SYSCTL_HOVER_MOVE && clamped == 0);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_hover_move", 1, &id, &clamped) == 1);
+    assert(id == SHENG_SYSCTL_HOVER_MOVE && clamped == 1);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_hover_move", -1, &id, &clamped) == 0);
+    assert(id == SHENG_SYSCTL_HOVER_MOVE && clamped == 0);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_hover_move", 2, &id, &clamped) == 0);
+    assert(id == SHENG_SYSCTL_HOVER_MOVE && clamped == 1);
+
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_lift_drop", 0, &id, &clamped) == 1 && clamped == 0);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_lift_drop", 55, &id, &clamped) == 1 && clamped == 55);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_lift_drop", 100, &id, &clamped) == 1 && clamped == 100);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_lift_drop", -1, &id, &clamped) == 0 && clamped == 0);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_lift_drop", 101, &id, &clamped) == 0 && clamped == 100);
+
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_tap_slop", 0, &id, &clamped) == 1 && clamped == 0);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_tap_slop", 120, &id, &clamped) == 1 && clamped == 120);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_tap_slop", 200, &id, &clamped) == 1 && clamped == 200);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_tap_slop", -5, &id, &clamped) == 0 && clamped == 0);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_tap_slop", 201, &id, &clamped) == 0 && clamped == 200);
+
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_pmax", 1024, &id, &clamped) == 1 && clamped == 1024);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_pmax", 3000, &id, &clamped) == 1 && clamped == 3000);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_pmax", 4095, &id, &clamped) == 1 && clamped == 4095);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_pmax", 6000, &id, &clamped) == 1 && clamped == 6000);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_pmax", 8191, &id, &clamped) == 1 && clamped == 8191);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_pmax", 1023, &id, &clamped) == 0 && clamped == 1024);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_pmax", 8192, &id, &clamped) == 0 && clamped == 8191);
+
+    // 2. Reject unknown OIDs and shell/AppleScript injection payloads strictly
+    const char *badKeys[] = {
+        nullptr,
+        "",
+        "kern.ostype",
+        "kern.unixnu_disp_diag",
+        "kern.unixnu_pen_hover_move; id",
+        "kern.unixnu_pen_hover_move$(whoami)",
+        "kern.unixnu_pen_hover_move\" && reboot",
+        "kern.unixnu_pen_hover_move`id`",
+        "kern.unixnu_pen_hover_move ",
+        " kern.unixnu_pen_hover_move",
+        "KERN.UNIXNU_PEN_HOVER_MOVE",
+        "kern.unixnu_pen_pmax\n"
+    };
+    for (size_t i = 0; i < sizeof(badKeys) / sizeof(badKeys[0]); ++i) {
+        assert(sheng_pen_sysctl_validate(badKeys[i], 1, &id, &clamped) == 0);
+        assert(id == SHENG_SYSCTL_NONE && clamped == 0);
+        assert(sheng_pen_sysctl_format_assignment(badKeys[i], 1, buf, sizeof(buf)) == 0);
+        assert(buf[0] == '\0');
+    }
+
+    // 3. Safe assignment formatting (only canonical OID + bounded integer)
+    assert(sheng_pen_sysctl_format_assignment("kern.unixnu_pen_hover_move", 1, buf, sizeof(buf)) == 1);
+    assert(strcmp(buf, "kern.unixnu_pen_hover_move=1") == 0);
+    assert(sheng_pen_sysctl_format_assignment("kern.unixnu_pen_lift_drop", 55, buf, sizeof(buf)) == 1);
+    assert(strcmp(buf, "kern.unixnu_pen_lift_drop=55") == 0);
+    assert(sheng_pen_sysctl_format_assignment("kern.unixnu_pen_tap_slop", 120, buf, sizeof(buf)) == 1);
+    assert(strcmp(buf, "kern.unixnu_pen_tap_slop=120") == 0);
+    assert(sheng_pen_sysctl_format_assignment("kern.unixnu_pen_pmax", 4095, buf, sizeof(buf)) == 1);
+    assert(strcmp(buf, "kern.unixnu_pen_pmax=4095") == 0);
+    // Out-of-range value rejected by formatter
+    assert(sheng_pen_sysctl_format_assignment("kern.unixnu_pen_pmax", 9999, buf, sizeof(buf)) == 0);
+    assert(buf[0] == '\0');
+    // Insufficient buffer rejected cleanly
+    char tiny[8];
+    assert(sheng_pen_sysctl_format_assignment("kern.unixnu_pen_pmax", 4095, tiny, sizeof(tiny)) == 0);
+    assert(tiny[0] == '\0');
+
+    // 4. Pressure sensitivity preset bucketing
+    assert(sheng_pen_sysctl_pmax_to_preset_index(3000) == 0);
+    assert(sheng_pen_sysctl_pmax_to_preset_index(3096) == 0);
+    assert(sheng_pen_sysctl_pmax_to_preset_index(4095) == 1);
+    assert(sheng_pen_sysctl_pmax_to_preset_index(5000) == 1);
+    assert(sheng_pen_sysctl_pmax_to_preset_index(6000) == 2);
+    assert(sheng_pen_sysctl_pmax_to_preset_index(8191) == 2);
+    assert(sheng_pen_sysctl_preset_index_to_pmax(0) == 3000);
+    assert(sheng_pen_sysctl_preset_index_to_pmax(1) == 4095);
+    assert(sheng_pen_sysctl_preset_index_to_pmax(2) == 6000);
+
+    printf("[PASS] test_v22_sysctl_allowlist_and_sanitizer\n");
+}
+
 int main() {
     test_mac_codec();
     test_kernel_diag_parser();
@@ -977,6 +1295,9 @@ int main() {
     test_v21_sliding_window_velocity_no_paired_spike();
     test_v21_post_scroll_refractory_and_proximity_leave();
     test_v21_double_click_tracker();
-    printf("ALL SHENG PEN DOCK + SETTINGS CORE TESTS PASSED (15/15)\n");
+    test_v22_button_scroll_glide_animator();
+    test_v22_focus_key_short_long_press_and_reset();
+    test_v22_sysctl_allowlist_and_sanitizer();
+    printf("ALL SHENG PEN DOCK + SETTINGS CORE TESTS PASSED (18/18)\n");
     return 0;
 }
