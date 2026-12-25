@@ -37,6 +37,10 @@ void sheng_iohid_event_set_fixed(IOHIDEvent *ev, uint32_t field, int32_t value, 
     __asm__("__ZN10IOHIDEvent13setFixedValueEjij");
 void sheng_iohid_event_append_child(IOHIDEvent *parent, IOHIDEvent *child)
     __asm__("__ZN10IOHIDEvent11appendChildEPS_");
+extern volatile uint32_t sheng_pen_pscale __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_tilt_scale __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_pmax __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_barrel_btns __attribute__((weak_import));
 }
 
 class ShengPenHidService;
@@ -62,9 +66,9 @@ class ShengPenHidService : public IOHIDEventService {
     OSArray *usagePairs = nullptr;
 
     unsigned penMode = 4u;      // 4 = Stylus collection+child, 5 = Finger parent+Stylus child, 6 = flat Stylus
-    unsigned pressureMax = 4095u;
-    unsigned tiltScale = SHENG_PEN_TILT_SCALE_NORM;
-    unsigned pressureScale = SHENG_PEN_PRESSURE_SCALE_NORM;
+    unsigned pressureMax = 8191u;
+    unsigned tiltScale = SHENG_PEN_TILT_SCALE_S16;
+    unsigned pressureScale = SHENG_PEN_PRESSURE_SCALE_U16;
     char displayUuidStr[37] = {};
 
     bool prevInRange = false;
@@ -218,12 +222,13 @@ class ShengPenHidService : public IOHIDEventService {
                                     int32_t identity, bool inRange, bool touch, uint32_t buttons,
                                     IOFixed fx, IOFixed fy, int32_t pressureVal,
                                     int32_t tiltXVal, int32_t tiltYVal,
-                                    uint32_t eventMask, bool isCollection) {
+                                    uint32_t eventMask, bool isCollection,
+                                    unsigned curPressureScale, unsigned curTiltScale) {
         const IOOptionBits opts = SHENG_HID_TRANSDUCER_OPT_DISPLAY_INT |
             (inRange ? SHENG_HID_TRANSDUCER_OPT_RANGE : 0u) |
             (touch ? SHENG_HID_TRANSDUCER_OPT_TOUCH : 0u);
         const IOFixed initPressure = (type == SHENG_HID_TRANSDUCER_TYPE_STYLUS &&
-                                      pressureScale == SHENG_PEN_PRESSURE_SCALE_NORM)
+                                      curPressureScale == SHENG_PEN_PRESSURE_SCALE_NORM)
                                          ? (IOFixed)pressureVal
                                          : 0;
         IOHIDEvent *ev = IOHIDEvent::digitizerEvent(
@@ -238,7 +243,7 @@ class ShengPenHidService : public IOHIDEventService {
         sheng_iohid_event_set_int(ev, SHENG_HID_FIELD_DIG_BUTTON_MASK, (int32_t)buttons, 0u);
         sheng_iohid_event_set_int(ev, SHENG_HID_FIELD_DIG_COLLECTION, isCollection ? 1 : 0, 0u);
         if (type == SHENG_HID_TRANSDUCER_TYPE_STYLUS) {
-            if (pressureScale == SHENG_PEN_PRESSURE_SCALE_U16) {
+            if (curPressureScale == SHENG_PEN_PRESSURE_SCALE_U16) {
                 // 26C5035r setIntegerValue(0x000b000a) stores exact (double)val at _data+0x40
                 // (avoids 16.16 IOFixed +32767.9999 ceiling when scaling to 0..65535).
                 sheng_iohid_event_set_int(ev, SHENG_HID_FIELD_DIG_PRESSURE, pressureVal, 0u);
@@ -247,7 +252,7 @@ class ShengPenHidService : public IOHIDEventService {
             }
             // Set TiltX and TiltY independently (26C5035r orientationType is 0 = Tilt
             // for Stylus; avoids Apple's digitizerEventWithTiltOrientation yTilt bug).
-            if (tiltScale == SHENG_PEN_TILT_SCALE_S16) {
+            if (curTiltScale == SHENG_PEN_TILT_SCALE_S16) {
                 sheng_iohid_event_set_int(ev, SHENG_HID_FIELD_DIG_TILT_X, tiltXVal, 0u);
                 sheng_iohid_event_set_int(ev, SHENG_HID_FIELD_DIG_TILT_Y, tiltYVal, 0u);
             } else {
@@ -266,25 +271,47 @@ class ShengPenHidService : public IOHIDEventService {
     }
 
     IOReturn dispatchSample(const ShengPenSample &s) {
+        uint32_t curPmax = pressureMax;
+        if (&sheng_pen_pmax) {
+            const uint32_t v = __atomic_load_n(&sheng_pen_pmax, __ATOMIC_RELAXED);
+            if (v >= 256u && v <= 65535u) curPmax = v;
+        }
+        uint32_t curPscale = pressureScale;
+        if (&sheng_pen_pscale) {
+            const uint32_t v = __atomic_load_n(&sheng_pen_pscale, __ATOMIC_RELAXED);
+            if (v <= SHENG_PEN_PRESSURE_SCALE_U16) curPscale = v;
+        }
+        uint32_t curTscale = tiltScale;
+        if (&sheng_pen_tilt_scale) {
+            const uint32_t v = __atomic_load_n(&sheng_pen_tilt_scale, __ATOMIC_RELAXED);
+            if (v <= SHENG_PEN_TILT_SCALE_S16) curTscale = v;
+        }
+        uint32_t curBarrelBtns = 0u;
+        if (&sheng_pen_barrel_btns) {
+            curBarrelBtns = __atomic_load_n(&sheng_pen_barrel_btns, __ATOMIC_RELAXED) ? 1u : 0u;
+        }
+
         const bool inRange = (s.flags & 1u) != 0u;
         const bool touch = inRange && ((s.flags & 2u) != 0u) && s.pressure > 0u;
-        const uint32_t buttons = inRange ? sheng_pen_hid_button_mask(s.flags, touch ? 1 : 0) : 0u;
+        const uint32_t buttons = inRange
+            ? sheng_pen_hid_button_mask_ex(s.flags, touch ? 1 : 0, curBarrelBtns)
+            : 0u;
         const IOFixed fx = sheng_pen_scale_axis_fixed(s.x, SHENG_PEN_RAW_X_MAX);
         const IOFixed fy = sheng_pen_scale_axis_fixed(s.y, SHENG_PEN_RAW_Y_MAX);
         const int32_t curPressure = touch
-            ? ((pressureScale == SHENG_PEN_PRESSURE_SCALE_U16)
-                   ? (int32_t)sheng_pen_scale_pressure_u16(s.pressure, pressureMax)
-                   : (int32_t)sheng_pen_scale_pressure_fixed(s.pressure, pressureMax))
+            ? ((curPscale == SHENG_PEN_PRESSURE_SCALE_U16)
+                   ? (int32_t)sheng_pen_scale_pressure_u16(s.pressure, curPmax)
+                   : (int32_t)sheng_pen_scale_pressure_fixed(s.pressure, curPmax))
             : 0;
         const int32_t curTiltX = inRange
-            ? ((tiltScale == SHENG_PEN_TILT_SCALE_S16)
+            ? ((curTscale == SHENG_PEN_TILT_SCALE_S16)
                    ? (int32_t)sheng_pen_scale_tilt_s16(s.tx)
-                   : (int32_t)sheng_pen_scale_tilt_fixed(s.tx, tiltScale))
+                   : (int32_t)sheng_pen_scale_tilt_fixed(s.tx, curTscale))
             : 0;
         const int32_t curTiltY = inRange
-            ? ((tiltScale == SHENG_PEN_TILT_SCALE_S16)
+            ? ((curTscale == SHENG_PEN_TILT_SCALE_S16)
                    ? (int32_t)sheng_pen_scale_tilt_s16(s.ty)
-                   : (int32_t)sheng_pen_scale_tilt_fixed(s.ty, tiltScale))
+                   : (int32_t)sheng_pen_scale_tilt_fixed(s.ty, curTscale))
             : 0;
 
         if (!inRange && !prevInRange) {
@@ -308,17 +335,17 @@ class ShengPenHidService : public IOHIDEventService {
             // Mode 6 (A/B): Flat single Stylus IOHIDEvent (collection=0).
             root = buildDigitizerEvent(ts, 1u, SHENG_HID_TRANSDUCER_TYPE_STYLUS, 1,
                                        inRange, touch, buttons, fx, fy, curPressure, curTiltX, curTiltY,
-                                       eventMask, false);
+                                       eventMask, false, curPscale, curTscale);
         } else if (penMode == 5u) {
             // Mode 5 (A/B): Exact Apple IOHIDEventDriver::handleDigitizerCollectionReport
             // framing — Finger (2) collection parent + Stylus (0) child with full pressure/tilt.
             root = buildDigitizerEvent(ts, 0u, SHENG_HID_TRANSDUCER_TYPE_FINGER, 2,
                                        inRange, touch, buttons, fx, fy, 0, 0, 0,
-                                       eventMask, true);
+                                       eventMask, true, curPscale, curTscale);
             if (root) {
                 IOHIDEvent *child = buildDigitizerEvent(ts, 1u, SHENG_HID_TRANSDUCER_TYPE_STYLUS, 1,
                                                         inRange, touch, buttons, fx, fy, curPressure, curTiltX, curTiltY,
-                                                        eventMask, false);
+                                                        eventMask, false, curPscale, curTscale);
                 if (!child) {
                     root->release();
                     return kIOReturnNoMemory;
@@ -331,11 +358,11 @@ class ShengPenHidService : public IOHIDEventService {
             // (collection=0), carrying full pressure and independent TiltX/TiltY on both.
             root = buildDigitizerEvent(ts, 0u, SHENG_HID_TRANSDUCER_TYPE_STYLUS, 1,
                                        inRange, touch, buttons, fx, fy, curPressure, curTiltX, curTiltY,
-                                       eventMask, true);
+                                       eventMask, true, curPscale, curTscale);
             if (root) {
                 IOHIDEvent *child = buildDigitizerEvent(ts, 1u, SHENG_HID_TRANSDUCER_TYPE_STYLUS, 1,
                                                         inRange, touch, buttons, fx, fy, curPressure, curTiltX, curTiltY,
-                                                        eventMask, false);
+                                                        eventMask, false, curPscale, curTscale);
                 if (!child) {
                     root->release();
                     return kIOReturnNoMemory;
@@ -364,9 +391,12 @@ class ShengPenHidService : public IOHIDEventService {
 public:
     void configure(unsigned mode, unsigned pmax, unsigned tscale, unsigned pscale) {
         penMode = (mode >= 4u && mode <= 6u) ? mode : 4u;
-        pressureMax = (pmax >= 256u && pmax <= 65535u) ? pmax : 4095u;
-        tiltScale = (tscale <= SHENG_PEN_TILT_SCALE_S16) ? tscale : SHENG_PEN_TILT_SCALE_NORM;
-        pressureScale = (pscale <= SHENG_PEN_PRESSURE_SCALE_U16) ? pscale : SHENG_PEN_PRESSURE_SCALE_NORM;
+        pressureMax = (pmax >= 256u && pmax <= 65535u) ? pmax : 8191u;
+        tiltScale = (tscale <= SHENG_PEN_TILT_SCALE_S16) ? tscale : SHENG_PEN_TILT_SCALE_S16;
+        pressureScale = (pscale <= SHENG_PEN_PRESSURE_SCALE_U16) ? pscale : SHENG_PEN_PRESSURE_SCALE_U16;
+        if (&sheng_pen_pmax) __atomic_store_n(&sheng_pen_pmax, pressureMax, __ATOMIC_RELEASE);
+        if (&sheng_pen_tilt_scale) __atomic_store_n(&sheng_pen_tilt_scale, tiltScale, __ATOMIC_RELEASE);
+        if (&sheng_pen_pscale) __atomic_store_n(&sheng_pen_pscale, pressureScale, __ATOMIC_RELEASE);
     }
 
     IOWorkLoop *getWorkLoop() const override {

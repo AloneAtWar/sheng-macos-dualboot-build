@@ -52,6 +52,7 @@ struct ShengPenBleDiag {
     uint32_t pressure;
     uint32_t pMax;
     uint32_t bleDtMs;
+    uint8_t  r5Sample[8];
 };
 
 static inline int sheng_pen_ble_decode_pressure_for_pid(uint32_t pid,

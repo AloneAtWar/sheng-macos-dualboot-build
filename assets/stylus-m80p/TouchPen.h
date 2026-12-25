@@ -30,7 +30,7 @@ static inline unsigned currentPressure(unsigned value, uint64_t timestamp,
 }
 
 struct Point {
-    int x, y, tiltX, tiltY;
+    int x, y, tiltX, tiltY, tipStrength;
 };
 
 struct PalmCooldown {
@@ -81,7 +81,8 @@ static inline int clamp(int value, int low, int high)
 }
 
 template<unsigned Nodes, unsigned Lines, bool RowMajor>
-static bool axis(const uint8_t *plane, const uint16_t (&centres)[Nodes], int threshold, int &coordinate)
+static bool axis(const uint8_t *plane, const uint16_t (&centres)[Nodes], int threshold, int &coordinate,
+                 int *energyOut = nullptr)
 {
     const auto value = [&](unsigned node, unsigned line) {
         return sample(plane, RowMajor ? line * Nodes + node : node * Lines + line);
@@ -121,8 +122,10 @@ static bool axis(const uint8_t *plane, const uint16_t (&centres)[Nodes], int thr
     const int left = peak ? clamp(response(peak - 1) - background, 0, centre > 0 ? centre : 0) : 0;
     const int right = peak + 1 < Nodes ?
         clamp(response(peak + 1) - background, 0, centre > 0 ? centre : 0) : 0;
-    if (centre <= 0 || centre + left + right < threshold) return false;
+    const int energy = centre + left + right;
+    if (centre <= 0 || energy < threshold) return false;
     if ((peak == 0 || peak + 1 == Nodes) && centre < 650 && left + right < centre / 4) return false;
+    if (energyOut) *energyOut = energy;
 
     int offset = 0;
     if (peak && peak + 1 < Nodes) {
@@ -172,11 +175,13 @@ static inline bool decode(const uint8_t *payload, size_t length, bool tracking, 
     };
     const uint8_t *planes = payload + planeOffset;
     int shortAxis, longAxis;
+    int shortEnergy = 0, longEnergy = 0;
     const int signalThreshold = tracking ? 200 : 260;
-    if (!axis<40,12,false>(planes, shortCentres, signalThreshold, shortAxis) ||
-        !axis<60,8,true>(planes + planeBytes, longCentres, signalThreshold, longAxis)) return false;
+    if (!axis<40,12,false>(planes, shortCentres, signalThreshold, shortAxis, &shortEnergy) ||
+        !axis<60,8,true>(planes + planeBytes, longCentres, signalThreshold, longAxis, &longEnergy)) return false;
 
-    point = {clamp(longAxis, 0, longMax), shortMax - clamp(shortAxis, 0, shortMax), 0, 0};
+    const int tipStrength = shortEnergy < longEnergy ? shortEnergy : longEnergy;
+    point = {clamp(longAxis, 0, longMax), shortMax - clamp(shortAxis, 0, shortMax), 0, 0, tipStrength};
     int ringShort, ringLong;
     if (axis<40,12,false>(planes + 2 * planeBytes, shortCentres, 200, ringShort) &&
         axis<60,8,true>(planes + 3 * planeBytes, longCentres, 200, ringLong)) {
