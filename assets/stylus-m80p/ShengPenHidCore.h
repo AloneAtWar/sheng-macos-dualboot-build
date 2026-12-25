@@ -12,18 +12,28 @@ extern "C" {
 #endif
 
 // Panel dimensions (12.4" 3:2 display: 262.1 mm x 174.7 mm) in 16.16 IOFixed mm.
-#define SHENG_PEN_WIDTH_MM_FIXED   ((262u << 16) + 6554u)
-#define SHENG_PEN_HEIGHT_MM_FIXED  ((174u << 16) + 45875u)
+#define SHENG_PEN_WIDTH_MM_FIXED           ((262u << 16) + 6554u)
+#define SHENG_PEN_HEIGHT_MM_FIXED          ((174u << 16) + 45875u)
+#define SHENG_PEN_POINTER_RESOLUTION_FIXED (400u << 16)
 
 // Raw NT36532E active-pen coordinate span (0..30479 x 0..20319).
 #define SHENG_PEN_RAW_X_MAX        30479
 #define SHENG_PEN_RAW_Y_MAX        20319
 #define SHENG_PEN_TILT_MAX_DEG     70
 
+// Pressure scaling modes for touch-pen-pscale=<0|1> in ShengPenHidService.
+#define SHENG_PEN_PRESSURE_SCALE_NORM  0u  // 0.0..1.0 in 16.16 IOFixed (0..0x10000 via setFixedValue)
+#define SHENG_PEN_PRESSURE_SCALE_U16   1u  // 0..65535 integer double (via setIntegerValue)
+
 // Tilt scaling modes for touch-pen-tilt-scale=<0|1|2> in ShengPenHidService.
 #define SHENG_PEN_TILT_SCALE_NORM  0u  // deg / 90.0 in 16.16 IOFixed ([-1.0, +1.0])
 #define SHENG_PEN_TILT_SCALE_DEG   1u  // raw degrees in 16.16 IOFixed ([-70.0, +70.0])
-#define SHENG_PEN_TILT_SCALE_S16   2u  // (deg * 32767 / 90) in 16.16 IOFixed
+#define SHENG_PEN_TILT_SCALE_S16   2u  // (deg * 32767 / 90) exact integer ([-32767, +32767])
+
+// HID Digitizer usage page & usages required for BackBoard:HID pen matching.
+#define SHENG_HID_USAGE_PAGE_DIGITIZER          0x0du
+#define SHENG_HID_USAGE_DIG_PEN                 0x02u
+#define SHENG_HID_USAGE_DIG_STYLUS              0x20u
 
 // Verified 26C5035r IOHIDFamily Digitizer event type & field constants
 // (cross-checked directly against 26C5035r IOHIDEvent::setIntegerValue/setFixedValue).
@@ -73,6 +83,13 @@ static inline int32_t sheng_pen_scale_pressure_fixed(uint32_t pressure, uint32_t
     if (!pressure || !pmax) return 0;
     if (pressure >= pmax) return 0x10000;
     return (int32_t)(((uint64_t)pressure * 65536ULL + (pmax / 2u)) / pmax);
+}
+
+static inline uint32_t sheng_pen_scale_pressure_u16(uint32_t pressure, uint32_t pmax)
+{
+    if (!pressure || !pmax) return 0u;
+    if (pressure >= pmax) return 65535u;
+    return (uint32_t)(((uint64_t)pressure * 65535ULL + (pmax / 2u)) / pmax);
 }
 
 static inline int sheng_pen_clamp_tilt_deg(int deg)

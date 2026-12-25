@@ -221,12 +221,22 @@ static void test_sheng_pen_hid_core() {
     int32_t midX = sheng_pen_scale_axis_fixed(SHENG_PEN_RAW_X_MAX / 2, SHENG_PEN_RAW_X_MAX);
     assert(midX >= 0x7ff0 && midX <= 0x8010);
 
-    // Pressure scaling 0..4095 -> 0..0x10000
+    // Pressure scaling 0..4095 -> 0..0x10000 (fixed) and 0..65535 (u16 integer mode)
     assert(sheng_pen_scale_pressure_fixed(0u, 4095u) == 0);
     assert(sheng_pen_scale_pressure_fixed(4095u, 4095u) == 0x10000);
     assert(sheng_pen_scale_pressure_fixed(6000u, 4095u) == 0x10000);
     int32_t halfP = sheng_pen_scale_pressure_fixed(2048u, 4095u);
     assert(halfP >= 0x7ff0 && halfP <= 0x8020);
+    assert(sheng_pen_scale_pressure_u16(0u, 4095u) == 0u);
+    assert(sheng_pen_scale_pressure_u16(4095u, 4095u) == 65535u);
+    assert(sheng_pen_scale_pressure_u16(6000u, 4095u) == 65535u);
+    assert(sheng_pen_scale_pressure_u16(100u, 0u) == 0u);
+    uint32_t halfU16 = sheng_pen_scale_pressure_u16(2048u, 4095u);
+    assert(halfU16 >= 32768u && halfU16 <= 32784u);
+    assert(SHENG_PEN_PRESSURE_SCALE_NORM == 0u && SHENG_PEN_PRESSURE_SCALE_U16 == 1u);
+    assert(SHENG_PEN_POINTER_RESOLUTION_FIXED == 26214400u);
+    assert(SHENG_HID_USAGE_PAGE_DIGITIZER == 0x0du);
+    assert(SHENG_HID_USAGE_DIG_PEN == 0x02u && SHENG_HID_USAGE_DIG_STYLUS == 0x20u);
 
     // Independent X/Y tilt scaling across all 3 tilt-scale modes
     // Mode 0 (normalized deg / 90.0 in 16.16 fixed): 45 deg -> 0.5 (0x8000), -45 deg -> -0x8000
@@ -287,6 +297,10 @@ static void test_sheng_pen_hid_core() {
         assert(u1[8] == '-' && u1[13] == '-' && u1[14] == '5' && u1[18] == '-' && u1[23] == '-');
         assert(u1[19] == '8' || u1[19] == '9' || u1[19] == 'A' || u1[19] == 'B');
     }
+    // Literal golden UUID v5 assertion for synthetic non-device seed (guards against shared-algorithm regressions).
+    char golden[37];
+    sheng_pen_format_container_uuid(0x0123456789abcdefULL, golden);
+    assert(strcmp(golden, "5FD4E93C-DF05-537D-9E08-44E95FB34827") == 0);
     assert(SHENG_HID_TRANSDUCER_TYPE_STYLUS == 0u);
     assert(SHENG_HID_TRANSDUCER_TYPE_FINGER == 2u);
     assert(SHENG_HID_FIELD_DIG_IDENTITY == 0x000b0006u);

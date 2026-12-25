@@ -59,10 +59,12 @@ class ShengPenHidService : public IOHIDEventService {
     OSString *transportStr = nullptr;
     OSString *manufacturerStr = nullptr;
     OSString *productStr = nullptr;
+    OSArray *usagePairs = nullptr;
 
     unsigned penMode = 4u;      // 4 = Stylus collection+child, 5 = Finger parent+Stylus child, 6 = flat Stylus
     unsigned pressureMax = 4095u;
     unsigned tiltScale = SHENG_PEN_TILT_SCALE_NORM;
+    unsigned pressureScale = SHENG_PEN_PRESSURE_SCALE_NORM;
     char displayUuidStr[37] = {};
 
     bool prevInRange = false;
@@ -112,10 +114,13 @@ class ShengPenHidService : public IOHIDEventService {
         //    FNV-1a UUID v5 derivation from /chosen/unique-chip-id.
         uint64_t seed = 0;
         if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
-            OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
-            if (id && id->getLength() >= sizeof(seed)) {
-                memcpy(&seed, id->getBytesNoCopy(), sizeof(seed));
+            OSObject *idObj = chosen->copyProperty("unique-chip-id");
+            if (OSData *id = OSDynamicCast(OSData, idObj)) {
+                if (id->getLength() >= sizeof(seed) && id->getBytesNoCopy() != nullptr) {
+                    memcpy(&seed, id->getBytesNoCopy(), sizeof(seed));
+                }
             }
+            OSSafeReleaseNULL(idObj);
             chosen->release();
         }
         sheng_pen_format_container_uuid(seed, out);
@@ -129,21 +134,38 @@ class ShengPenHidService : public IOHIDEventService {
         return src;
     }
 
-    void publishUsagePairs() {
-        OSArray *pairs = OSArray::withCapacity(1);
+    static bool appendUsagePair(OSArray *pairs, uint32_t usagePage, uint32_t usage) {
         OSDictionary *pair = OSDictionary::withCapacity(2);
-        OSNumber *page = OSNumber::withNumber(0x0dULL, 32);
-        OSNumber *usage = OSNumber::withNumber(0x02ULL, 32);
-        if (pairs && pair && page && usage) {
-            pair->setObject("DeviceUsagePage", page);
-            pair->setObject("DeviceUsage", usage);
-            pairs->setObject(pair);
-            setProperty("DeviceUsagePairs", pairs);
+        OSNumber *pageNum = OSNumber::withNumber((unsigned long long)usagePage, 32);
+        OSNumber *usageNum = OSNumber::withNumber((unsigned long long)usage, 32);
+        bool ok = false;
+        if (pairs && pair && pageNum && usageNum) {
+            pair->setObject("DeviceUsagePage", pageNum);
+            pair->setObject("DeviceUsage", usageNum);
+            ok = pairs->setObject(pair);
         }
-        OSSafeReleaseNULL(usage);
-        OSSafeReleaseNULL(page);
+        OSSafeReleaseNULL(usageNum);
+        OSSafeReleaseNULL(pageNum);
         OSSafeReleaseNULL(pair);
-        OSSafeReleaseNULL(pairs);
+        return ok;
+    }
+
+    bool buildUsagePairs() {
+        // BackBoard:HID matches built-in pens only when DeviceUsagePairs includes BOTH
+        // (Digitizer=0x0D, Pen=0x02) AND (Digitizer=0x0D, Stylus=0x20). Returned from
+        // getDeviceUsagePairs() (vtable slot 294, PAC 0xefa8) so IOHIDEventService::start()
+        // preserves both pairs when SET_HID_PROPERTIES runs prior to registerService().
+        OSArray *pairs = OSArray::withCapacity(2);
+        if (!pairs) return false;
+        if (!appendUsagePair(pairs, SHENG_HID_USAGE_PAGE_DIGITIZER, SHENG_HID_USAGE_DIG_PEN) ||
+            !appendUsagePair(pairs, SHENG_HID_USAGE_PAGE_DIGITIZER, SHENG_HID_USAGE_DIG_STYLUS)) {
+            pairs->release();
+            return false;
+        }
+        OSSafeReleaseNULL(usagePairs);
+        usagePairs = pairs;
+        setProperty("DeviceUsagePairs", usagePairs);
+        return true;
     }
 
     void publishSurfaceAndThresholds() {
@@ -161,7 +183,9 @@ class ShengPenHidService : public IOHIDEventService {
         OSSafeReleaseNULL(w);
         OSSafeReleaseNULL(dims);
 
-        setProperty("SupportedEventMask", SHENG_HID_SUPPORTED_EVENT_MASK_DIG, 64);
+        setProperty("SupportedHIDEventMask", SHENG_HID_SUPPORTED_EVENT_MASK_DIG, 64);
+        setProperty("SupportsInk", 1ULL, 32);
+        setProperty("HIDPointerResolution", (unsigned long long)SHENG_PEN_POINTER_RESOLUTION_FIXED, 32);
         setProperty("HIDPointerButtonCount", 3ULL, 32);
         setProperty("DigitizerTipThreshold", 0ULL, 32);
         setProperty("DigitizerCollectionDispatch", collectionMode);
@@ -192,15 +216,19 @@ class ShengPenHidService : public IOHIDEventService {
 
     IOHIDEvent *buildDigitizerEvent(uint64_t ts, uint32_t transducerId, uint32_t type,
                                     int32_t identity, bool inRange, bool touch, uint32_t buttons,
-                                    IOFixed fx, IOFixed fy, IOFixed fpressure,
-                                    IOFixed ftiltX, IOFixed ftiltY,
+                                    IOFixed fx, IOFixed fy, int32_t pressureVal,
+                                    int32_t tiltXVal, int32_t tiltYVal,
                                     uint32_t eventMask, bool isCollection) {
         const IOOptionBits opts = SHENG_HID_TRANSDUCER_OPT_DISPLAY_INT |
             (inRange ? SHENG_HID_TRANSDUCER_OPT_RANGE : 0u) |
             (touch ? SHENG_HID_TRANSDUCER_OPT_TOUCH : 0u);
+        const IOFixed initPressure = (type == SHENG_HID_TRANSDUCER_TYPE_STYLUS &&
+                                      pressureScale == SHENG_PEN_PRESSURE_SCALE_NORM)
+                                         ? (IOFixed)pressureVal
+                                         : 0;
         IOHIDEvent *ev = IOHIDEvent::digitizerEvent(
             ts, transducerId, type, inRange, buttons,
-            fx, fy, 0, fpressure, 0, 0, opts);
+            fx, fy, 0, initPressure, 0, 0, opts);
         if (!ev) return nullptr;
         sheng_iohid_event_set_int(ev, SHENG_HID_FIELD_DIG_IDENTITY, identity, 0u);
         sheng_iohid_event_set_int(ev, SHENG_HID_FIELD_DIG_DISPLAY_INT, 1, 0u);
@@ -210,11 +238,22 @@ class ShengPenHidService : public IOHIDEventService {
         sheng_iohid_event_set_int(ev, SHENG_HID_FIELD_DIG_BUTTON_MASK, (int32_t)buttons, 0u);
         sheng_iohid_event_set_int(ev, SHENG_HID_FIELD_DIG_COLLECTION, isCollection ? 1 : 0, 0u);
         if (type == SHENG_HID_TRANSDUCER_TYPE_STYLUS) {
-            sheng_iohid_event_set_fixed(ev, SHENG_HID_FIELD_DIG_PRESSURE, fpressure, 0u);
+            if (pressureScale == SHENG_PEN_PRESSURE_SCALE_U16) {
+                // 26C5035r setIntegerValue(0x000b000a) stores exact (double)val at _data+0x40
+                // (avoids 16.16 IOFixed +32767.9999 ceiling when scaling to 0..65535).
+                sheng_iohid_event_set_int(ev, SHENG_HID_FIELD_DIG_PRESSURE, pressureVal, 0u);
+            } else {
+                sheng_iohid_event_set_fixed(ev, SHENG_HID_FIELD_DIG_PRESSURE, (IOFixed)pressureVal, 0u);
+            }
             // Set TiltX and TiltY independently (26C5035r orientationType is 0 = Tilt
             // for Stylus; avoids Apple's digitizerEventWithTiltOrientation yTilt bug).
-            sheng_iohid_event_set_fixed(ev, SHENG_HID_FIELD_DIG_TILT_X, ftiltX, 0u);
-            sheng_iohid_event_set_fixed(ev, SHENG_HID_FIELD_DIG_TILT_Y, ftiltY, 0u);
+            if (tiltScale == SHENG_PEN_TILT_SCALE_S16) {
+                sheng_iohid_event_set_int(ev, SHENG_HID_FIELD_DIG_TILT_X, tiltXVal, 0u);
+                sheng_iohid_event_set_int(ev, SHENG_HID_FIELD_DIG_TILT_Y, tiltYVal, 0u);
+            } else {
+                sheng_iohid_event_set_fixed(ev, SHENG_HID_FIELD_DIG_TILT_X, (IOFixed)tiltXVal, 0u);
+                sheng_iohid_event_set_fixed(ev, SHENG_HID_FIELD_DIG_TILT_Y, (IOFixed)tiltYVal, 0u);
+            }
         }
         return ev;
     }
@@ -232,17 +271,29 @@ class ShengPenHidService : public IOHIDEventService {
         const uint32_t buttons = inRange ? sheng_pen_hid_button_mask(s.flags, touch ? 1 : 0) : 0u;
         const IOFixed fx = sheng_pen_scale_axis_fixed(s.x, SHENG_PEN_RAW_X_MAX);
         const IOFixed fy = sheng_pen_scale_axis_fixed(s.y, SHENG_PEN_RAW_Y_MAX);
-        const IOFixed fp = touch ? sheng_pen_scale_pressure_fixed(s.pressure, pressureMax) : 0;
-        const IOFixed ftx = inRange ? sheng_pen_scale_tilt_fixed(s.tx, tiltScale) : 0;
-        const IOFixed fty = inRange ? sheng_pen_scale_tilt_fixed(s.ty, tiltScale) : 0;
+        const int32_t curPressure = touch
+            ? ((pressureScale == SHENG_PEN_PRESSURE_SCALE_U16)
+                   ? (int32_t)sheng_pen_scale_pressure_u16(s.pressure, pressureMax)
+                   : (int32_t)sheng_pen_scale_pressure_fixed(s.pressure, pressureMax))
+            : 0;
+        const int32_t curTiltX = inRange
+            ? ((tiltScale == SHENG_PEN_TILT_SCALE_S16)
+                   ? (int32_t)sheng_pen_scale_tilt_s16(s.tx)
+                   : (int32_t)sheng_pen_scale_tilt_fixed(s.tx, tiltScale))
+            : 0;
+        const int32_t curTiltY = inRange
+            ? ((tiltScale == SHENG_PEN_TILT_SCALE_S16)
+                   ? (int32_t)sheng_pen_scale_tilt_s16(s.ty)
+                   : (int32_t)sheng_pen_scale_tilt_fixed(s.ty, tiltScale))
+            : 0;
 
         if (!inRange && !prevInRange) {
             return kIOReturnSuccess;
         }
 
         const bool posChanged = (fx != prevX || fy != prevY);
-        const bool attrChanged = (buttons != prevButtons || fp != prevPressure ||
-                                  ftx != prevTiltX || fty != prevTiltY);
+        const bool attrChanged = (buttons != prevButtons || curPressure != prevPressure ||
+                                  curTiltX != prevTiltX || curTiltY != prevTiltY);
         uint32_t eventMask = sheng_pen_hid_event_mask(
             inRange ? 1 : 0, prevInRange ? 1 : 0,
             touch ? 1 : 0, prevTouch ? 1 : 0,
@@ -256,7 +307,7 @@ class ShengPenHidService : public IOHIDEventService {
         if (penMode == 6u) {
             // Mode 6 (A/B): Flat single Stylus IOHIDEvent (collection=0).
             root = buildDigitizerEvent(ts, 1u, SHENG_HID_TRANSDUCER_TYPE_STYLUS, 1,
-                                       inRange, touch, buttons, fx, fy, fp, ftx, fty,
+                                       inRange, touch, buttons, fx, fy, curPressure, curTiltX, curTiltY,
                                        eventMask, false);
         } else if (penMode == 5u) {
             // Mode 5 (A/B): Exact Apple IOHIDEventDriver::handleDigitizerCollectionReport
@@ -266,27 +317,31 @@ class ShengPenHidService : public IOHIDEventService {
                                        eventMask, true);
             if (root) {
                 IOHIDEvent *child = buildDigitizerEvent(ts, 1u, SHENG_HID_TRANSDUCER_TYPE_STYLUS, 1,
-                                                        inRange, touch, buttons, fx, fy, fp, ftx, fty,
+                                                        inRange, touch, buttons, fx, fy, curPressure, curTiltX, curTiltY,
                                                         eventMask, false);
-                if (child) {
-                    sheng_iohid_event_append_child(root, child);
-                    child->release();
+                if (!child) {
+                    root->release();
+                    return kIOReturnNoMemory;
                 }
+                sheng_iohid_event_append_child(root, child);
+                child->release();
             }
         } else {
             // Mode 4 (Primary): Collection parent (Stylus, collection=1) + Stylus child
-            // (collection=0), carrying full 0..1.0 pressure and independent TiltX/TiltY on both.
+            // (collection=0), carrying full pressure and independent TiltX/TiltY on both.
             root = buildDigitizerEvent(ts, 0u, SHENG_HID_TRANSDUCER_TYPE_STYLUS, 1,
-                                       inRange, touch, buttons, fx, fy, fp, ftx, fty,
+                                       inRange, touch, buttons, fx, fy, curPressure, curTiltX, curTiltY,
                                        eventMask, true);
             if (root) {
                 IOHIDEvent *child = buildDigitizerEvent(ts, 1u, SHENG_HID_TRANSDUCER_TYPE_STYLUS, 1,
-                                                        inRange, touch, buttons, fx, fy, fp, ftx, fty,
+                                                        inRange, touch, buttons, fx, fy, curPressure, curTiltX, curTiltY,
                                                         eventMask, false);
-                if (child) {
-                    sheng_iohid_event_append_child(root, child);
-                    child->release();
+                if (!child) {
+                    root->release();
+                    return kIOReturnNoMemory;
                 }
+                sheng_iohid_event_append_child(root, child);
+                child->release();
             }
         }
 
@@ -299,18 +354,19 @@ class ShengPenHidService : public IOHIDEventService {
         prevX = fx;
         prevY = fy;
         prevButtons = buttons;
-        prevPressure = fp;
-        prevTiltX = ftx;
-        prevTiltY = fty;
+        prevPressure = curPressure;
+        prevTiltX = curTiltX;
+        prevTiltY = curTiltY;
         __atomic_add_fetch(&gPenHidEventCount, 1u, __ATOMIC_RELAXED);
         return kIOReturnSuccess;
     }
 
 public:
-    void configure(unsigned mode, unsigned pmax, unsigned tscale) {
+    void configure(unsigned mode, unsigned pmax, unsigned tscale, unsigned pscale) {
         penMode = (mode >= 4u && mode <= 6u) ? mode : 4u;
         pressureMax = (pmax >= 256u && pmax <= 65535u) ? pmax : 4095u;
         tiltScale = (tscale <= SHENG_PEN_TILT_SCALE_S16) ? tscale : SHENG_PEN_TILT_SCALE_NORM;
+        pressureScale = (pscale <= SHENG_PEN_PRESSURE_SCALE_U16) ? pscale : SHENG_PEN_PRESSURE_SCALE_NORM;
     }
 
     IOWorkLoop *getWorkLoop() const override {
@@ -321,24 +377,24 @@ public:
         if (!IOHIDEventService::handleStart(provider)) return false;
 
         workLoop = IOWorkLoop::workLoop();
-        transportStr = OSString::withCString("Virtual");
+        transportStr = OSString::withCString("SPI");
         manufacturerStr = OSString::withCString("Xiaomi");
         productStr = OSString::withCString("Sheng Focus Pen Service");
         if (!workLoop || !transportStr || !manufacturerStr || !productStr) return false;
+        if (!buildUsagePairs()) return false;
 
         setProperty("Built-In", true);
         setProperty("DisplayIntegrated", true);
         setProperty("HIDServiceSupport", true);
         setProperty("HIDDefaultBehavior", true);
-        setProperty("PrimaryUsagePage", 0x0dULL, 32);
-        setProperty("PrimaryUsage", 0x02ULL, 32);
-        publishUsagePairs();
+        setProperty("PrimaryUsagePage", (unsigned long long)SHENG_HID_USAGE_PAGE_DIGITIZER, 32);
+        setProperty("PrimaryUsage", (unsigned long long)SHENG_HID_USAGE_DIG_PEN, 32);
         const char *uuidSrc = publishDisplayIdentity();
         publishSurfaceAndThresholds();
 
         __atomic_store_n(&gPenHidService, this, __ATOMIC_RELEASE);
-        IOLog("[sheng-pen-svc] started mode=%u pmax=%u tiltScale=%u uuid=%s src=%s\n",
-              penMode, pressureMax, tiltScale, displayUuidStr, uuidSrc);
+        IOLog("[sheng-pen-svc] started mode=%u pmax=%u pscale=%u tiltScale=%u uuid=%s src=%s\n",
+              penMode, pressureMax, pressureScale, tiltScale, displayUuidStr, uuidSrc);
         return true;
     }
 
@@ -353,6 +409,7 @@ public:
         ShengPenHidService *expected = this;
         (void)__atomic_compare_exchange_n(&gPenHidService, &expected, nullptr, false,
                                           __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        OSSafeReleaseNULL(usagePairs);
         OSSafeReleaseNULL(transportStr);
         OSSafeReleaseNULL(manufacturerStr);
         OSSafeReleaseNULL(productStr);
@@ -363,11 +420,12 @@ public:
     OSString *getTransport() override { return transportStr; }
     OSString *getManufacturer() override { return manufacturerStr; }
     OSString *getProduct() override { return productStr; }
+    OSArray *getDeviceUsagePairs() override { return usagePairs; }
     UInt32 getLocationID() override { return 6u; }
     UInt32 getVendorID() override { return 0x0022u; }
     UInt32 getProductID() override { return 0x4d80u; }
-    UInt32 getPrimaryUsagePage() override { return 0x0du; }
-    UInt32 getPrimaryUsage() override { return 0x02u; }
+    UInt32 getPrimaryUsagePage() override { return SHENG_HID_USAGE_PAGE_DIGITIZER; }
+    UInt32 getPrimaryUsage() override { return SHENG_HID_USAGE_DIG_PEN; }
 
     bool submitSample(const ShengPenSample &sample) {
         if (!workLoop) return false;
@@ -378,9 +436,9 @@ public:
 
 OSDefineMetaClassAndStructors(ShengPenHidService, IOHIDEventService)
 
-extern "C" IOService *sheng_pen_hid_allocate(unsigned mode, unsigned pmax, unsigned tilt_scale) {
+extern "C" IOService *sheng_pen_hid_allocate(unsigned mode, unsigned pmax, unsigned tilt_scale, unsigned pressure_scale) {
     ShengPenHidService *svc = new ShengPenHidService;
-    if (svc) svc->configure(mode, pmax, tilt_scale);
+    if (svc) svc->configure(mode, pmax, tilt_scale, pressure_scale);
     return svc;
 }
 
