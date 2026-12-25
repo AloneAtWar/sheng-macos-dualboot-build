@@ -404,8 +404,69 @@ def main() -> int:
         "sheng.fdf guard RAW.inc under SHENG_VENDOR_HW=1",
     )
 
-    # 3. Fix ShengKeyInputDxe.c AddToConIn() multi-instance ConIn bug
+    # 3. Fix ShengKeyInputDxe.c AddToConIn() multi-instance ConIn bug & Power-key edge-trigger safety
     key_c = args.uefi / "Platforms/Xiaomi/shengPkg/Drivers/ShengKeyInputDxe/ShengKeyInputDxe.c"
+    replace_once(
+        key_c,
+        "STATIC\n"
+        "EFI_STATUS\n"
+        "EFIAPI\n"
+        "KeyReset (\n"
+        "  IN EFI_SIMPLE_TEXT_INPUT_PROTOCOL  *This,\n"
+        "  IN BOOLEAN                         ExtendedVerification\n"
+        "  )\n"
+        "{\n"
+        "  EFI_TPL  Tpl = gBS->RaiseTPL (TPL_NOTIFY);\n\n"
+        "  mHead  = 0;\n"
+        "  mCount = 0;\n"
+        "  gBS->RestoreTPL (Tpl);\n"
+        "  return EFI_SUCCESS;\n"
+        "}",
+        "STATIC\n"
+        "EFI_STATUS\n"
+        "EFIAPI\n"
+        "KeyReset (\n"
+        "  IN EFI_SIMPLE_TEXT_INPUT_PROTOCOL  *This,\n"
+        "  IN BOOLEAN                         ExtendedVerification\n"
+        "  )\n"
+        "{\n"
+        "  EFI_TPL  Tpl     = gBS->RaiseTPL (TPL_NOTIFY);\n"
+        "  UINT8    Pressed = 0;\n\n"
+        "  (VOID)ExtendedVerification;\n"
+        "  mHead  = 0;\n"
+        "  mCount = 0;\n"
+        "  if (sk_sample (&mArbiter, &mKeys, &Pressed) == 0) {\n"
+        "    mFilter.last   = Pressed;\n"
+        "    mFilter.stable = Pressed;\n"
+        "    ZeroMem (mFilter.held, sizeof (mFilter.held));\n"
+        "  }\n\n"
+        "  gBS->RestoreTPL (Tpl);\n"
+        "  if ((This != NULL) && (This->WaitForKey != NULL)) {\n"
+        "    (VOID)gBS->CheckEvent (This->WaitForKey);\n"
+        "  }\n\n"
+        "  return EFI_SUCCESS;\n"
+        "}",
+        "ShengKeyInputDxe KeyReset re-seed filter from hardware & clear WaitForKey",
+    )
+    replace_once(
+        key_c,
+        "  DEBUG ((DEBUG_INFO, \"ShengKeyInput: PON apid %d, volume up apid %d\\n\", mKeys.pon, mKeys.gpio));\n\n"
+        "  Status = gBS->CreateEvent (EVT_NOTIFY_WAIT, TPL_NOTIFY, KeyWait, NULL, &mInput.WaitForKey);",
+        "  DEBUG ((DEBUG_INFO, \"ShengKeyInput: PON apid %d, volume up apid %d\\n\", mKeys.pon, mKeys.gpio));\n\n"
+        "  //\n"
+        "  // Seed debounce filter from live hardware state so a Power/Volume key already\n"
+        "  // held at driver start cannot enqueue a synthetic press edge on startup.\n"
+        "  //\n"
+        "  {\n"
+        "    UINT8  InitialPressed = 0;\n"
+        "    if (sk_sample (&mArbiter, &mKeys, &InitialPressed) == 0) {\n"
+        "      mFilter.last   = InitialPressed;\n"
+        "      mFilter.stable = InitialPressed;\n"
+        "    }\n"
+        "  }\n\n"
+        "  Status = gBS->CreateEvent (EVT_NOTIFY_WAIT, TPL_NOTIFY, KeyWait, NULL, &mInput.WaitForKey);",
+        "ShengKeyInputDxe seed initial key filter from hardware state",
+    )
     replace_once(
         key_c,
         "  UINT8       *Old, *New;",
@@ -437,6 +498,50 @@ def main() -> int:
         "      }\n"
         "    }",
         "ShengKeyInputDxe AppendDevicePathInstance fix",
+    )
+
+    # 3b. Harden ShengCoverKeyboardDxe.c KeyReset() so held keys do not re-fire on ConIn->Reset()
+    cover_c = args.uefi / "Platforms/Xiaomi/shengPkg/Drivers/ShengCoverKeyboardDxe/ShengCoverKeyboardDxe.c"
+    replace_once(
+        cover_c,
+        "STATIC\n"
+        "EFI_STATUS\n"
+        "EFIAPI\n"
+        "KeyReset (\n"
+        "  IN EFI_SIMPLE_TEXT_INPUT_PROTOCOL  *This,\n"
+        "  IN BOOLEAN                         ExtendedVerification\n"
+        "  )\n"
+        "{\n"
+        "  EFI_TPL  Tpl = gBS->RaiseTPL (TPL_NOTIFY);\n\n"
+        "  (VOID)This;\n"
+        "  (VOID)ExtendedVerification;\n"
+        "  mHead  = 0;\n"
+        "  mCount = 0;\n"
+        "  sc_key_reset (&mKeyState);\n"
+        "  gBS->RestoreTPL (Tpl);\n"
+        "  return EFI_SUCCESS;\n"
+        "}",
+        "STATIC\n"
+        "EFI_STATUS\n"
+        "EFIAPI\n"
+        "KeyReset (\n"
+        "  IN EFI_SIMPLE_TEXT_INPUT_PROTOCOL  *This,\n"
+        "  IN BOOLEAN                         ExtendedVerification\n"
+        "  )\n"
+        "{\n"
+        "  EFI_TPL  Tpl = gBS->RaiseTPL (TPL_NOTIFY);\n\n"
+        "  (VOID)ExtendedVerification;\n"
+        "  mHead                 = 0;\n"
+        "  mCount                = 0;\n"
+        "  mKeyState.RepeatUsage = 0;\n"
+        "  mKeyState.RepeatTicks = 0;\n"
+        "  gBS->RestoreTPL (Tpl);\n"
+        "  if ((This != NULL) && (This->WaitForKey != NULL)) {\n"
+        "    (VOID)gBS->CheckEvent (This->WaitForKey);\n"
+        "  }\n\n"
+        "  return EFI_SUCCESS;\n"
+        "}",
+        "ShengCoverKeyboardDxe KeyReset preserve Held[] & clear WaitForKey",
     )
 
     # 4. Patch MemoryMapLib.c (keeping PR #12 16GB + HyperOS 3 carveouts intact!)
@@ -735,8 +840,9 @@ def main() -> int:
     replace_once(
         unilib / "Menu.c",
         "#define TICK_MS             100",
-        "#define TICK_MS             20",
-        "Menu.c raise timer refresh to 50 FPS (20 ms)",
+        "#define TICK_MS                20\n"
+        "#define INSTANT_BOOT_GUARD_MS  300U",
+        "Menu.c raise timer refresh to 50 FPS (20 ms) & add 300 ms instant-boot guard",
     )
     replace_once(
         unilib / "Menu.c",
@@ -941,6 +1047,7 @@ def main() -> int:
         "  INTN           LastShownSecond;",
         "  BOOLEAN        UserActive;\n"
         "  BOOLEAN        ExplicitPaused;\n"
+        "  UINT32         MenuElapsedMs;\n"
         "  INTN           RemainingMs;\n"
         "  INTN           TotalMs;\n"
         "  UINTN          CountdownTarget;\n"
@@ -948,7 +1055,7 @@ def main() -> int:
         "  UINTN          RotateMs;\n"
         "  UINTN          RotateAccum;\n"
         "  INTN           LastShownSecond;",
-        "Menu.c add countdown pause & target tracking locals",
+        "Menu.c add countdown pause, target & post-draw guard tracking locals",
     )
     replace_once(
         unilib / "Menu.c",
@@ -1050,8 +1157,30 @@ def main() -> int:
         "      UniXNUUiDrawEntry (Ui, Config, Selected, TRUE);\n"
         "    }\n"
         "  }",
+        "  //\n"
+        "  // Flush buffered pre-menu keys & touches right after Frame 0 draw so residual\n"
+        "  // keyboard/power-key input during wallpaper decode cannot instant-boot Entry 0.\n"
+        "  //\n"
+        "  if (gST->ConIn != NULL) {\n"
+        "    EFI_INPUT_KEY  DrainKey;\n"
+        "    UINTN          DrainIdx;\n\n"
+        "    if (gST->ConIn->Reset != NULL) {\n"
+        "      (VOID)gST->ConIn->Reset (gST->ConIn, FALSE);\n"
+        "    }\n\n"
+        "    if (gST->ConIn->ReadKeyStroke != NULL) {\n"
+        "      for (DrainIdx = 0;\n"
+        "           (DrainIdx < 64U) && (gST->ConIn->ReadKeyStroke (gST->ConIn, &DrainKey) == EFI_SUCCESS);\n"
+        "           DrainIdx++)\n"
+        "      {\n"
+        "      }\n"
+        "    }\n"
+        "  }\n\n"
+        "  if ((AbsPtr != NULL) && (AbsPtr->Reset != NULL)) {\n"
+        "    (VOID)AbsPtr->Reset (AbsPtr, FALSE);\n"
+        "  }\n\n"
         "  UserActive      = FALSE;\n"
         "  ExplicitPaused  = FALSE;\n"
+        "  MenuElapsedMs   = 0U;\n"
         "  Previous        = Selected;\n"
         "  RotateAccum     = 0;\n"
         "  LastShownSecond = -2;\n"
@@ -1072,6 +1201,9 @@ def main() -> int:
         "    }\n\n"
         "    Previous = Selected;\n"
         "    if (Signaled == 0) {\n"
+        "      if (MenuElapsedMs < INSTANT_BOOT_GUARD_MS) {\n"
+        "        MenuElapsedMs += TICK_MS;\n"
+        "      }\n\n"
         "      UniXNUTouchTick (&TouchTap, TICK_MS);\n\n"
         "      if (!ExplicitPaused && (RemainingMs > 0)) {\n"
         "        RemainingMs -= TICK_MS;\n"
@@ -1128,12 +1260,20 @@ def main() -> int:
         "        }\n\n"
         "        NavKey = TRUE;\n"
         "      } else if ((Key.UnicodeChar >= L'1') && (Key.UnicodeChar <= L'9') && ((UINTN)(Key.UnicodeChar - L'1') < Count)) {\n"
+        "        if (MenuElapsedMs < INSTANT_BOOT_GUARD_MS) {\n"
+        "          UniXNULog (\"menu: ignored early key %c at %u ms\", Key.UnicodeChar, MenuElapsedMs);\n"
+        "          continue;\n"
+        "        }\n\n"
         "        Selected = Key.UnicodeChar - L'1';\n"
         "        UniXNULog (\"menu: key %c, booting %u\", Key.UnicodeChar, (UINT32)Selected);\n"
         "        break;\n"
         "      } else if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||\n"
         "                 (Key.UnicodeChar == L' ') || (Key.ScanCode == SCAN_SUSPEND))\n"
         "      {\n"
+        "        if (MenuElapsedMs < INSTANT_BOOT_GUARD_MS) {\n"
+        "          UniXNULog (\"menu: ignored early confirm at %u ms\", MenuElapsedMs);\n"
+        "          continue;\n"
+        "        }\n\n"
         "        if (!UserActive) {\n"
         "          Selected = Config->DefaultIndex;\n"
         "        }\n\n"
@@ -1175,6 +1315,10 @@ def main() -> int:
         "            LastShownSecond = -2;\n"
         "          }\n"
         "        } else if (Act == UniXNUTouchBoot) {\n"
+        "          if (MenuElapsedMs < INSTANT_BOOT_GUARD_MS) {\n"
+        "            UniXNULog (\"menu: ignored early touch boot at %u ms\", MenuElapsedMs);\n"
+        "            continue;\n"
+        "          }\n\n"
         "          UserActive     = TRUE;\n"
         "          ExplicitPaused = TRUE;\n"
         "          Selected       = Target;\n"
@@ -1210,7 +1354,7 @@ def main() -> int:
         "    UniXNUUiDrawEntry (Ui, Config, Previous, FALSE);\n"
         "    UniXNUUiDrawEntry (Ui, Config, Selected, TRUE);\n"
         "  }",
-        "Menu.c permanently stop countdown on any manual selection/interaction, Left/Right nav & touch",
+        "Menu.c flush ConIn/Touch post-Frame-0, add 300ms instant-boot guard, permanently stop countdown on manual selection, Left/Right nav & touch",
     )
 
     # 7. Switch immediately to pure-black Retina Apple splash for XNU (macOS) in modern theme,
