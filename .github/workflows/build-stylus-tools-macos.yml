@@ -1,0 +1,52 @@
+name: Build Stylus macOS Apps (ShengPenDock + PenEventProbe)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/focus-pen-m80p
+    paths:
+      - 'assets/stylus-m80p/macos-tools/**'
+      - 'scripts/build-stylus-tools-macos.sh'
+      - 'tests/test_sheng_pen_dock.cpp'
+      - '.github/workflows/build-stylus-tools-macos.yml'
+
+concurrency:
+  group: build-stylus-tools-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-stylus-tools:
+    runs-on: macos-15
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Run all stylus host unit tests (ASan + UBSan)
+        run: |
+          set -euo pipefail
+          xcrun --sdk macosx clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            tests/test_stylus_m80p.cpp -o /tmp/test_stylus_m80p
+          /tmp/test_stylus_m80p
+
+          xcrun --sdk macosx clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            tests/test_sheng_pen_dock.cpp -o /tmp/test_sheng_pen_dock
+          /tmp/test_sheng_pen_dock
+
+      - name: Build, ad-hoc sign, verify, and package macOS .app bundles
+        run: |
+          set -euo pipefail
+          bash scripts/build-stylus-tools-macos.sh out-stylus-tools
+
+      - name: Upload stylus apps artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stylus-apps-arm64
+          path: |
+            out-stylus-tools/ShengPenDock.app.tar.gz
+            out-stylus-tools/PenEventProbe.app.tar.gz
+            out-stylus-tools/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30

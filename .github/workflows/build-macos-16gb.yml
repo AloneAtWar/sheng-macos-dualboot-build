@@ -109,18 +109,12 @@ jobs:
           xcrun --sdk macosx clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
             repo/tests/test_stylus_m80p.cpp -o /tmp/test_stylus_m80p
           /tmp/test_stylus_m80p
+          xcrun --sdk macosx clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            repo/tests/test_sheng_pen_dock.cpp -o /tmp/test_sheng_pen_dock
+          /tmp/test_sheng_pen_dock
 
-          mkdir -p stylus-tools-out
-          xcrun --sdk macosx clang -arch arm64 -O2 -Wall -Wextra -Werror -fobjc-arc \
-            -framework Foundation -framework IOKit -framework CoreBluetooth -framework IOBluetooth \
-            repo/assets/stylus-m80p/macos-tools/sheng-pen-dock.m -o stylus-tools-out/sheng-pen-dock
-          xcrun --sdk macosx clang -arch arm64 -O2 -Wall -Wextra -Werror -fobjc-arc \
-            -framework Foundation -framework AppKit \
-            repo/assets/stylus-m80p/macos-tools/pen-event-probe.m -o stylus-tools-out/pen-event-probe
-          codesign --force --sign - stylus-tools-out/sheng-pen-dock
-          codesign --force --sign - stylus-tools-out/pen-event-probe
-          file stylus-tools-out/sheng-pen-dock stylus-tools-out/pen-event-probe
-          tar -czf stylus-tools-arm64.tar.gz -C stylus-tools-out sheng-pen-dock pen-event-probe
+          bash repo/scripts/build-stylus-tools-macos.sh stylus-tools-out
+          cp stylus-tools-out/stylus-tools-arm64.tar.gz stylus-tools-arm64.tar.gz
           ls -lh stylus-tools-arm64.tar.gz
 
       - name: Restore build inputs cache
