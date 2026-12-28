@@ -8,7 +8,7 @@ Design constraints:
 - Strict license boundaries:
   * ShengNovatekTouch: Apache-2.0
   * UniXNU-sheng / ShengHidInput / QcaBluetooth public API & adv fixup: BSD-2-Clause-Patent
-  * QcaBluetooth core (`qbt_internal.h` / `qbt_core.c`): GPL-2.0-only (calls clean-room BSD header)
+  * QcaBluetooth core (`qbt_internal.h` / `qbt_core.c` / `qbt_linux.c`): GPL-2.0-only (calls clean-room BSD header)
 """
 from __future__ import annotations
 
@@ -41,6 +41,15 @@ def copy_asset(src: Path, dst: Path, label: str) -> None:
         return
     shutil.copyfile(src, dst)
     print(f"[OK]   {dst}: copied {label}")
+
+
+def write_text_if_changed(dst: Path, content: str, label: str) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_file() and dst.read_text(encoding="utf-8") == content:
+        print(f"[SKIP] {dst}: {label} unchanged")
+        return
+    dst.write_text(content, encoding="utf-8", newline="\n")
+    print(f"[OK]   {dst}: wrote {label}")
 
 
 def patch_novatek(device: Path) -> None:
@@ -1519,7 +1528,7 @@ def patch_boot_diag(device: Path) -> None:
 
 
 def patch_qca_bluetooth(device: Path) -> None:
-    """Wire opt-in board-agnostic BLE stylus ADV discoverability fixup (UniXNU/QcaBluetooth#13 @ d7c1e9fe6e)."""
+    """Wire opt-in BLE stylus ADV fixup (UniXNU/QcaBluetooth#13 @ d7c1e9fe6e) and LE 0x3E/0x06 interval floor (AloneAtWar/QcaBluetooth#2 @ a1f45dc0fc)."""
     qbt_dir = device / "drivers/QcaBluetooth"
     copy_asset(
         ASSETS / "qbt_ble_adv_fixup.h",
@@ -1545,8 +1554,10 @@ def patch_qca_bluetooth(device: Path) -> None:
         "    struct qbt_discovery_stats discovery;\n",
         "    uint64_t coex_clamps, coex_restores;\n"
         "    uint64_t stylus_adv_rewrites;\n"
+        "    /* le_conn_param_clamps: remote LE connection parameter requests rewritten to the floor. */\n"
+        "    uint64_t le_conn_param_clamps;\n"
         "    struct qbt_discovery_stats discovery;\n",
-        "qbt.h add stylus_adv_rewrites stat",
+        "qbt.h add stylus_adv_rewrites & le_conn_param_clamps stats",
     )
     replace_once(
         qbt_h,
@@ -1561,8 +1572,20 @@ def patch_qca_bluetooth(device: Path) -> None:
         "typedef int (*qbt_stylus_adv_target_fn)(void *ctx, uint8_t mac_le[6], uint32_t *profile_idx);\n"
         "void qbt_set_stylus_adv_config(struct qbt *, const qbt_stylus_adv_profile *profiles,\n"
         "                               unsigned count, qbt_stylus_adv_target_fn fn, void *ctx);\n"
+        "#define QBT_LE_CONN_PARAM_API 1\n"
+        "/* Opt-in floor for HCI_LE_Remote_Connection_Parameter_Request (0x3E/0x06) intervals in 1.25 ms\n"
+        " * units. 0 (the qbt_create default) leaves requests untouched; nonzero values are kept within\n"
+        " * 0x0006..0x0C80. A host rejecting requests below its own minimum instead of clamping them\n"
+        " * leaves the peripheral in its slow power-save interval. The board may set, change or clear (0)\n"
+        " * the floor at any time; it persists across qbt_boot, including Bluetooth off/on and recovery\n"
+        " * from a controller fault. */\n"
+        "void qbt_set_le_conn_param_min_interval(struct qbt *, uint16_t min_interval);\n"
+        "/* Pure helper on the H4-stripped 13-byte request: raises Interval_Min to min_interval and\n"
+        " * Interval_Max with it while keeping the supervision timeout invariant. Malformed requests\n"
+        " * are left untouched. Returns true only when bytes were rewritten. */\n"
+        "bool qbt_clamp_le_remote_conn_param_req(uint8_t *evt, size_t len, uint16_t min_interval);\n"
         "#ifdef __cplusplus\n",
-        "qbt.h declare QBT_STYLUS_ADV_API & qbt_set_stylus_adv_config",
+        "qbt.h declare QBT_STYLUS_ADV_API & QBT_LE_CONN_PARAM_API",
     )
 
     qbt_int = qbt_dir / "src/qbt_internal.h"
@@ -1580,13 +1603,14 @@ def patch_qca_bluetooth(device: Path) -> None:
         "    uint16_t coex_swallow_opcode;\n"
         "    uint8_t trace_command[258]; unsigned trace_command_length;\n",
         "    uint16_t coex_swallow_opcode;\n"
+        "    uint16_t le_conn_param_min_interval;\n"
         "    const qbt_stylus_adv_profile *stylus_adv_profiles;\n"
         "    unsigned stylus_adv_profile_count;\n"
         "    qbt_stylus_adv_target_fn stylus_adv_target;\n"
         "    void *stylus_adv_ctx;\n"
         "    qbt_stylus_adv_cache stylus_adv_cache;\n"
         "    uint8_t trace_command[258]; unsigned trace_command_length;\n",
-        "qbt_internal.h add stylus_adv_* fields to struct qbt",
+        "qbt_internal.h add le_conn_param_min_interval & stylus_adv_* fields to struct qbt",
     )
 
     qbt_core = qbt_dir / "src/qbt_core.c"
@@ -1634,6 +1658,9 @@ def patch_qca_bluetooth(device: Path) -> None:
         "            }\n"
         "        }\n"
         "        if (!rewrote) memcpy(q->forward + 1, e, n);\n"
+        "        /* Only the forwarded copy is rewritten; q->event keeps what the controller sent. */\n"
+        "        if (qbt_clamp_le_remote_conn_param_req(q->forward + 1, out_len, q->le_conn_param_min_interval))\n"
+        "            q->stats.le_conn_param_clamps++;\n"
         "        q->forward_length = out_len + 1u;\n"
         "    } else q->stats.unmatched_events++;\n"
         "}\n"
@@ -1647,8 +1674,190 @@ def patch_qca_bluetooth(device: Path) -> None:
         "    memset(&q->stylus_adv_cache, 0, sizeof(q->stylus_adv_cache));\n"
         "}\n"
         "struct qbt *qbt_create(const struct qbt_platform *p) {\n",
-        "qbt_core.c wire LE Meta 0x02/0x0D fixup hook & qbt_set_stylus_adv_config",
+        "qbt_core.c wire LE Meta 0x02/0x0D fixup & 0x3E/0x06 interval clamp in event()",
     )
+    replace_once(
+        qbt_core,
+        "    } else {\n"
+        "        q->stats.coex_restores++;\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "size_t qbt_transmit_capacity(const struct qbt *q) {\n",
+        "    } else {\n"
+        "        q->stats.coex_restores++;\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "/* HCI_LE_Remote_Connection_Parameter_Request, H4-stripped: [0x3E, 0x0B, 0x06, handle(2),\n"
+        " * Interval_Min(2), Interval_Max(2), Max_Latency(2), Timeout(2)]. Parameter bounds are those of\n"
+        " * Core Spec Vol 4 Part E 7.8.18. */\n"
+        "#define QBT_LE_INTERVAL_MIN 0x0006u\n"
+        "#define QBT_LE_INTERVAL_MAX 0x0C80u\n"
+        "#define QBT_LE_LATENCY_MAX 0x01F3u\n"
+        "#define QBT_LE_TIMEOUT_MIN 0x000Au\n"
+        "#define QBT_LE_TIMEOUT_MAX 0x0C80u\n"
+        "static uint16_t le_interval_floor(uint16_t min_interval) {\n"
+        "    if (min_interval && min_interval < QBT_LE_INTERVAL_MIN) return QBT_LE_INTERVAL_MIN;\n"
+        "    if (min_interval > QBT_LE_INTERVAL_MAX) return QBT_LE_INTERVAL_MAX;\n"
+        "    return min_interval;\n"
+        "}\n"
+        "bool qbt_clamp_le_remote_conn_param_req(uint8_t *evt, size_t len, uint16_t min_interval) {\n"
+        "    min_interval = le_interval_floor(min_interval);\n"
+        "    if (!evt || !min_interval || len != 13u || evt[0] != 0x3e || evt[1] != 0x0b || evt[2] != 0x06)\n"
+        "        return false;\n"
+        "    uint32_t ivl_min = evt[5] | (uint32_t)evt[6] << 8, ivl_max = evt[7] | (uint32_t)evt[8] << 8;\n"
+        "    uint32_t latency = evt[9] | (uint32_t)evt[10] << 8, timeout = evt[11] | (uint32_t)evt[12] << 8;\n"
+        "    if (ivl_min < QBT_LE_INTERVAL_MIN || ivl_max < ivl_min || ivl_max > QBT_LE_INTERVAL_MAX ||\n"
+        "        latency > QBT_LE_LATENCY_MAX || timeout < QBT_LE_TIMEOUT_MIN || timeout > QBT_LE_TIMEOUT_MAX) return false;\n"
+        "    if (ivl_min >= min_interval) return false;\n"
+        "    ivl_min = min_interval; if (ivl_max < ivl_min) ivl_max = ivl_min;\n"
+        "    /* Vol 4 Part E 7.8.31: Timeout * 10 ms > (1 + Max_Latency) * Interval_Max * 2.5 ms, i.e.\n"
+        "     * 4 * Timeout > (1 + latency) * Interval_Max. Raise the timeout; when no valid timeout covers\n"
+        "     * the latency, keep 0x0C80 and the largest latency it does cover. */\n"
+        "    if (4u * timeout <= (1u + latency) * ivl_max) {\n"
+        "        timeout = (1u + latency) * ivl_max / 4u + 1u;\n"
+        "        if (timeout < QBT_LE_TIMEOUT_MIN) timeout = QBT_LE_TIMEOUT_MIN;\n"
+        "        if (timeout > QBT_LE_TIMEOUT_MAX) {\n"
+        "            timeout = QBT_LE_TIMEOUT_MAX;\n"
+        "            latency = (4u * QBT_LE_TIMEOUT_MAX - 1u) / ivl_max - 1u; /* at least 2: ivl_max <= 0x0C80 */\n"
+        "        }\n"
+        "    }\n"
+        "    evt[5] = (uint8_t)ivl_min; evt[6] = (uint8_t)(ivl_min >> 8);\n"
+        "    evt[7] = (uint8_t)ivl_max; evt[8] = (uint8_t)(ivl_max >> 8);\n"
+        "    evt[9] = (uint8_t)latency; evt[10] = (uint8_t)(latency >> 8);\n"
+        "    evt[11] = (uint8_t)timeout; evt[12] = (uint8_t)(timeout >> 8);\n"
+        "    return true;\n"
+        "}\n"
+        "void qbt_set_le_conn_param_min_interval(struct qbt *q, uint16_t min_interval) {\n"
+        "    if (q) q->le_conn_param_min_interval = le_interval_floor(min_interval);\n"
+        "}\n"
+        "\n"
+        "size_t qbt_transmit_capacity(const struct qbt *q) {\n",
+        "qbt_core.c implement qbt_clamp_le_remote_conn_param_req & qbt_set_le_conn_param_min_interval",
+    )
+
+    qbt_linux = qbt_dir / "src/qbt_linux.c"
+    replace_once(
+        qbt_linux,
+        "    struct qbt_platform platform=q->ops;struct qbt_stats stats=q->stats;\n"
+        "    memset(q,0,sizeof(*q));q->ops=platform;q->stats=stats;q->stats.tlv_sent=q->stats.tlv_acks=0;q->clock_on=true;q->info.baud=115200;q->info.state=1;\n",
+        "    struct qbt_platform platform=q->ops;struct qbt_stats stats=q->stats;\n"
+        "    uint16_t le_conn_param_min_interval=q->le_conn_param_min_interval; /* board policy outlives the reset */\n"
+        "    memset(q,0,sizeof(*q));q->ops=platform;q->stats=stats;q->le_conn_param_min_interval=le_conn_param_min_interval;\n"
+        "    q->stats.tlv_sent=q->stats.tlv_acks=0;q->clock_on=true;q->info.baud=115200;q->info.state=1;\n",
+        "qbt_linux.c preserve le_conn_param_min_interval across qbt_boot()",
+    )
+
+    if (qbt_dir / "tests").is_dir():
+        copy_asset(
+            REPO_ROOT / "tests/ble_adv_fixup_test.c",
+            qbt_dir / "tests/ble_adv_fixup_test.c",
+            "QcaBluetooth tests/ble_adv_fixup_test.c",
+        )
+        copy_asset(
+            REPO_ROOT / "tests/le_conn_param_test.c",
+            qbt_dir / "tests/le_conn_param_test.c",
+            "QcaBluetooth tests/le_conn_param_test.c",
+        )
+        runtime_c = qbt_dir / "tests/runtime.c"
+        if runtime_c.is_file():
+            replace_once(
+                runtime_c,
+                "int main(void){initialization();failures();progress_reports();speed_settle();receive_pressure();discovery();discovery_trace();sleep_and_wake();lost_wake();clock_failure();tx_ibs_boundaries();wake_during_clock_stop();refused_write();puts(\"PASS: original Linux WCN7850 setup, firmware/BID fallback, NVM edits, H4 fragmentation/backpressure, status failure, true timeout, partial DMA TX, IBS packet boundaries, clock/wake recovery, terminal clock faults, wake during a clock stop, refused writes and bounded discovery trace callbacks\");}\n",
+                "/* The LE connection parameter floor is board policy, not link state: qbt_boot resets the core for\n"
+                " * a first boot, a Bluetooth off/on cycle and recovery from a controller fault, and must keep it. */\n"
+                "static void le_conn_param_floor_persists(void){\n"
+                "    struct fixture *f=calloc(1,sizeof(*f));make(f,3);\n"
+                "    uint8_t request[14]={4,0x3e,0x0b,0x06,1,0,6,0,8,0,5,0,0xf4,1};\n"
+                "    uint8_t clamped[14]={4,0x3e,0x0b,0x06,1,0,12,0,12,0,5,0,0xf4,1};\n"
+                "    assert(!f->q->le_conn_param_min_interval); /* qbt_create default */\n"
+                "    qbt_set_le_conn_param_min_interval(f->q,12); /* chosen before the first boot */\n"
+                "    for(unsigned cycle=0;cycle<3;cycle++){\n"
+                "        if(cycle==1)assert(!qbt_shutdown(f->q)); /* Bluetooth off, then on */\n"
+                "        if(cycle==2)qbt_fail(f->q,-EIO); /* controller fault, then recovery */\n"
+                "        assert(!boot(f));qbt_set_service(f->q,true);\n"
+                "        assert(f->q->le_conn_param_min_interval==12);\n"
+                "        f->received_length=0;\n"
+                "        assert(qbt_receive(f->q,request,sizeof(request))==sizeof(request));\n"
+                "        assert(f->received_length==sizeof(clamped)&&!memcmp(f->received,clamped,sizeof(clamped)));\n"
+                "        struct qbt_stats stats;qbt_get_stats(f->q,&stats);assert(stats.le_conn_param_clamps==cycle+1);\n"
+                "    }\n"
+                "    /* Cleared before a boot stays cleared after it. */\n"
+                "    qbt_set_le_conn_param_min_interval(f->q,0);assert(!qbt_shutdown(f->q));assert(!boot(f));qbt_set_service(f->q,true);\n"
+                "    f->received_length=0;assert(qbt_receive(f->q,request,sizeof(request))==sizeof(request));\n"
+                "    assert(f->received_length==sizeof(request)&&!memcmp(f->received,request,sizeof(request)));\n"
+                "    destroy(f);free(f);\n"
+                "}\n"
+                "int main(void){initialization();failures();progress_reports();speed_settle();receive_pressure();discovery();discovery_trace();sleep_and_wake();lost_wake();clock_failure();tx_ibs_boundaries();wake_during_clock_stop();refused_write();le_conn_param_floor_persists();puts(\"PASS: original Linux WCN7850 setup, firmware/BID fallback, NVM edits, H4 fragmentation/backpressure, status failure, true timeout, partial DMA TX, IBS packet boundaries, clock/wake recovery, terminal clock faults, wake during a clock stop, refused writes, bounded discovery trace callbacks and LE connection parameter floor across boot, off/on and fault recovery\");}\n",
+                "QcaBluetooth tests/runtime.c add le_conn_param_floor_persists()",
+            )
+
+    if (qbt_dir / "tools").is_dir():
+        write_text_if_changed(
+            qbt_dir / "tools/test-ble-adv.py",
+            "#!/usr/bin/env python3\n"
+            "# SPDX-License-Identifier: BSD-2-Clause-Patent\n"
+            '"""Exercise stylus discovery through the H4 receive path on the host."""\n'
+            "from pathlib import Path\n"
+            "import subprocess\n"
+            "\n"
+            "root = Path(__file__).resolve().parents[1]\n"
+            'out = root / "out/ble-adv-test"\n'
+            "out.mkdir(parents=True, exist_ok=True)\n"
+            'exe = out / "ble-adv"\n'
+            "subprocess.run([\n"
+            '    "clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",\n'
+            '    "-fsanitize=address,undefined", "-fno-sanitize-recover=all",\n'
+            '    "-Iinclude", "-Isrc", "tests/ble_adv_fixup_test.c", "src/qbt_core.c",\n'
+            '    "-o", str(exe),\n'
+            "], cwd=root, check=True)\n"
+            "subprocess.run([exe], check=True)\n",
+            "QcaBluetooth tools/test-ble-adv.py",
+        )
+        write_text_if_changed(
+            qbt_dir / "tools/test-le-conn-param.py",
+            "#!/usr/bin/env python3\n"
+            "# SPDX-License-Identifier: BSD-2-Clause-Patent\n"
+            '"""Host ASan/UBSan test for the opt-in LE Remote Connection Parameter Request (0x3E/0x06) interval floor."""\n'
+            "import hashlib\n"
+            "import json\n"
+            "import os\n"
+            "import subprocess\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "\n"
+            "root = Path(__file__).resolve().parents[1]\n"
+            'out = root / "out/le-conn-param-test"\n'
+            "out.mkdir(parents=True, exist_ok=True)\n"
+            'sources = ["src/qbt_core.c", "tests/le_conn_param_test.c"]\n'
+            "cmd = [\n"
+            '    "clang", "-std=c11", "-O1", "-g",\n'
+            '    "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-sign-compare",\n'
+            '    "-fsanitize=address,undefined", "-fno-omit-frame-pointer",\n'
+            '    *["-I" + str(root / d) for d in ["include", "src"]],\n'
+            "    *[str(root / s) for s in sources],\n"
+            '    "-o", str(out / "le-conn-param"),\n'
+            "]\n"
+            "subprocess.run(cmd, check=True)\n"
+            "res = subprocess.run(\n"
+            '    [str(out / "le-conn-param")],\n'
+            "    text=True, capture_output=True,\n"
+            '    env={**os.environ, "UBSAN_OPTIONS": "halt_on_error=1", "ASAN_OPTIONS": "detect_leaks=0"},\n'
+            ")\n"
+            "if res.returncode != 0 or res.stderr:\n"
+            "    sys.stderr.write(res.stdout + res.stderr)\n"
+            '    raise SystemExit(f"FAIL: le_conn_param_test exited with {res.returncode}")\n'
+            'print(res.stdout, end="")\n'
+            '(out / "report.json").write_text(json.dumps({\n'
+            '    "passed": True,\n'
+            '    "hardware_verified": False,\n'
+            '    "sanitizers": ["address", "undefined"],\n'
+            '    "output": res.stdout.strip(),\n'
+            '    "inputs": {s: hashlib.sha256((root / s).read_bytes()).hexdigest() for s in sources},\n'
+            '}, indent=2) + "\\n")\n',
+            "QcaBluetooth tools/test-le-conn-param.py",
+        )
 
 
 def patch_bluetooth_probe(device: Path) -> None:
@@ -1704,6 +1913,18 @@ def patch_bluetooth_probe(device: Path) -> None:
         "#endif\n"
         "    if(bt.log>=2) {\n",
         "BluetoothProbe.cpp register Focus Pen ADV profile after qbt_boot()",
+    )
+
+    replace_once(
+        bt,
+        "    bt.core=qbt_create(&ops);if(!bt.core){native_bluetooth_stats[0]=3;return;}\n"
+        "    struct qbt_transport_ops transport={nullptr,wake,requestPower};\n",
+        "    bt.core=qbt_create(&ops);if(!bt.core){native_bluetooth_stats[0]=3;return;}\n"
+        "#ifdef QBT_LE_CONN_PARAM_API\n"
+        "    qbt_set_le_conn_param_min_interval(bt.core, 12);\n"
+        "#endif\n"
+        "    struct qbt_transport_ops transport={nullptr,wake,requestPower};\n",
+        "BluetoothProbe.cpp enable sheng 15 ms LE connection interval floor (QcaBluetooth#2)",
     )
 
 
