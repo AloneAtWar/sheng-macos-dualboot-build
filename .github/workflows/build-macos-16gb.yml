@@ -112,6 +112,10 @@ jobs:
           xcrun --sdk macosx clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
             repo/tests/test_sheng_pen_dock.cpp -o /tmp/test_sheng_pen_dock
           /tmp/test_sheng_pen_dock
+          xcrun --sdk macosx clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -fno-sanitize-recover=all -I device/drivers/QcaBluetooth/include -I device/drivers/QcaBluetooth/src \
+            repo/tests/ble_adv_fixup_test.c device/drivers/QcaBluetooth/src/qbt_core.c -o /tmp/ble_adv_fixup_test
+          /tmp/ble_adv_fixup_test
 
           bash repo/scripts/build-stylus-tools-macos.sh stylus-tools-out
           cp stylus-tools-out/stylus-tools-arm64.tar.gz stylus-tools-arm64.tar.gz

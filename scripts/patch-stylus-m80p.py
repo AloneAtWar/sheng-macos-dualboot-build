@@ -7,7 +7,8 @@ Design constraints:
 - Opt-in default-off (`touch-pen=0` leaves v1.0.0 behavior untouched).
 - Strict license boundaries:
   * ShengNovatekTouch: Apache-2.0
-  * UniXNU-sheng / ShengHidInput: BSD-2-Clause-Patent
+  * UniXNU-sheng / ShengHidInput / QcaBluetooth public API & adv fixup: BSD-2-Clause-Patent
+  * QcaBluetooth core (`qbt_internal.h` / `qbt_core.c`): GPL-2.0-only (calls clean-room BSD header)
 """
 from __future__ import annotations
 
@@ -108,11 +109,16 @@ def patch_novatek(device: Path) -> None:
 
 
 def patch_sheng_hid_input(device: Path) -> None:
-    """BSD-2-Clause-Patent updates to ShengHidInput (NativeHidInput.cpp + PenBlePressure.h)."""
+    """BSD-2-Clause-Patent updates to ShengHidInput (NativeHidInput.cpp + PenBlePressure.h + PenBleProfile.h)."""
     copy_asset(
         ASSETS / "PenBlePressure.h",
         device / "drivers/ShengHidInput/PenBlePressure.h",
         "PenBlePressure.h",
+    )
+    copy_asset(
+        ASSETS / "PenBleProfile.h",
+        device / "drivers/ShengHidInput/PenBleProfile.h",
+        "PenBleProfile.h",
     )
     copy_asset(
         ASSETS / "ShengPenHidCore.h",
@@ -137,12 +143,13 @@ def patch_sheng_hid_input(device: Path) -> None:
         "#include <libkern/c++/OSArray.h>\n"
         "#include <libkern/c++/OSData.h>\n"
         "#include \"PenBlePressure.h\"\n"
+        "#include \"PenBleProfile.h\"\n"
         "#include \"ShengPenHidCore.h\"\n"
         "#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API\n"
         "#include <IOKit/hid/IOHIDElement.h>\n"
         "#endif\n"
         "#endif\n",
-        "NativeHidInput.cpp includes for penBle & PenBlePressure.h",
+        "NativeHidInput.cpp includes for penBle, PenBlePressure.h & PenBleProfile.h",
     )
 
     pen_block = """#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -180,29 +187,26 @@ static NativeHidInput *penPointerDevice;
 struct PenPointerSample { unsigned x, y; bool range, contact; };
 
 #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
-// Pure-kernel observer for Xiaomi Focus Pen (VID 0x0022 PID 0x4D80 / 0x4D81)
-// BLE HID IOHIDUserDevice: workloop-serialized reads of live Report ID 5
-// (pressure) and Report ID 2 (side keys 0x4E/0x4B & top Focus key 0x6E)
-// directly from kIOHIDInputReportElementsKey (actual IOHIDElement* instances).
+// Pure-kernel observer for BLE stylus IOHIDUserDevice instances defined in
+// kPenBleProfiles[] (PenBleProfile.h): workloop-serialized reads of live
+// pressure and button input reports from kIOHIDInputReportElementsKey.
 namespace penBle {
 constexpr unsigned kMaxDevices = 4;
-constexpr uint32_t kVendorId = SHENG_PEN_VID_XIAOMI_BT;
-constexpr uint32_t kProductIdM80p = SHENG_PEN_PID_FOCUS_M80P;
-constexpr uint32_t kProductIdP81c = SHENG_PEN_PID_FOCUS_PRO_P81C;
 constexpr uint64_t kPressureTimeoutNs = 500000000ull;
 
 struct Slot {
     IOHIDDevice *device;
-    IOHIDElement *report5;
-    IOHIDElement *report2;
+    const PenBleProfile *profile;
+    IOHIDElement *pressureReport;
+    IOHIDElement *buttonReport;
     uint32_t vid;
     uint32_t pid;
 };
 
 struct ReadState {
-    IOHIDElement *report5;
-    IOHIDElement *report2;
-    uint32_t pid;
+    const PenBleProfile *profile;
+    IOHIDElement *pressureReport;
+    IOHIDElement *buttonReport;
     bool hasPressure;
     uint32_t pressure;
     uint32_t rawPressure;
@@ -233,83 +237,85 @@ static IOHIDElement *asElement(OSObject *obj) {
 static IOHIDDevice *asHidDevice(IOService *svc) {
     return svc && svc->metaCast("IOHIDDevice") ? static_cast<IOHIDDevice *>(svc) : nullptr;
 }
-static bool isFocusPenBle(IOHIDDevice *device, uint32_t *vidOut, uint32_t *pidOut) {
-    if (!device) return false;
+static const PenBleProfile *matchProfile(IOHIDDevice *device, uint32_t *vidOut, uint32_t *pidOut) {
+    if (!device) return nullptr;
     OSObject *vidObj = device->copyProperty("VendorID");
     OSObject *pidObj = device->copyProperty("ProductID");
     OSObject *trObj  = device->copyProperty("Transport");
     OSNumber *vid = OSDynamicCast(OSNumber, vidObj);
     OSNumber *pid = OSDynamicCast(OSNumber, pidObj);
     OSString *tr  = OSDynamicCast(OSString, trObj);
-    bool ok = false;
+    const PenBleProfile *profile = nullptr;
     uint32_t v = 0, p = 0;
     if (vid && pid && tr &&
         (tr->isEqualTo("Bluetooth") || tr->isEqualTo("Bluetooth Low Energy") ||
          tr->isEqualTo("BluetoothLowEnergy"))) {
         v = vid->unsigned32BitValue();
         p = pid->unsigned32BitValue();
-        ok = (v == kVendorId && (p == kProductIdM80p || p == kProductIdP81c));
+        profile = pen_ble_profile_match(v, p);
     }
-    if (ok) {
+    if (profile) {
         if (vidOut) *vidOut = v;
         if (pidOut) *pidOut = p;
     }
     OSSafeReleaseNULL(trObj);
     OSSafeReleaseNULL(pidObj);
     OSSafeReleaseNULL(vidObj);
-    return ok;
+    return profile;
 }
 static void releaseSlot(Slot &slot) {
-    OSSafeReleaseNULL(slot.report5);
-    OSSafeReleaseNULL(slot.report2);
+    OSSafeReleaseNULL(slot.pressureReport);
+    OSSafeReleaseNULL(slot.buttonReport);
     OSSafeReleaseNULL(slot.device);
+    slot.profile = nullptr;
     slot.vid = 0;
     slot.pid = 0;
 }
 static bool onMatched(void *, void *, IOService *service, IONotifier *) {
     IOHIDDevice *device = asHidDevice(service);
     uint32_t vid = 0, pid = 0;
-    if (!isFocusPenBle(device, &vid, &pid)) return true;
-    IOHIDElement *report5 = nullptr;
-    IOHIDElement *report2 = nullptr;
+    const PenBleProfile *profile = matchProfile(device, &vid, &pid);
+    if (!profile) return true;
+    IOHIDElement *pressureReport = nullptr;
+    IOHIDElement *buttonReport = nullptr;
     if (OSObject *raw = device->copyProperty(kIOHIDInputReportElementsKey)) {
         if (OSArray *arr = OSDynamicCast(OSArray, raw)) {
             for (unsigned i = 0; i < arr->getCount(); ++i) {
                 IOHIDElement *elem = asElement(arr->getObject(i));
                 if (!elem) continue;
                 const uint32_t rid = elem->getReportID();
-                if (rid == 5u && !report5) {
-                    report5 = elem;
-                    report5->retain();
-                } else if (rid == 2u && !report2) {
-                    report2 = elem;
-                    report2->retain();
+                if (profile->pressure_report_id && rid == profile->pressure_report_id && !pressureReport) {
+                    pressureReport = elem;
+                    pressureReport->retain();
+                } else if (profile->button_report_id && rid == profile->button_report_id && !buttonReport) {
+                    buttonReport = elem;
+                    buttonReport->retain();
                 }
             }
         }
         raw->release();
     }
-    IOLog("[sheng-pen-ble] matched vid=0x%x pid=0x%x r5=%u r2=%u\\n",
-          vid, pid, report5 ? 1u : 0u, report2 ? 1u : 0u);
+    IOLog("[sheng-pen-ble] matched %s vid=0x%x pid=0x%x p=%u b=%u\\n",
+          profile->name, vid, pid, pressureReport ? 1u : 0u, buttonReport ? 1u : 0u);
     IOLockLock(gLock);
     ++gDiag.seen;
     gDiag.vid = vid;
     gDiag.pid = pid;
-    if (report5 || report2) {
+    if (pressureReport || buttonReport) {
         bool exists = false;
         for (unsigned i = 0; i < gSlotCount; ++i) {
             if (gSlots[i].device == device) { exists = true; break; }
         }
         if (!exists && gSlotCount < kMaxDevices) {
             device->retain();
-            gSlots[gSlotCount++] = {device, report5, report2, vid, pid};
-            report5 = report2 = nullptr;
+            gSlots[gSlotCount++] = {device, profile, pressureReport, buttonReport, vid, pid};
+            pressureReport = buttonReport = nullptr;
         }
         gDiag.attached = gSlotCount;
     }
     IOLockUnlock(gLock);
-    OSSafeReleaseNULL(report5);
-    OSSafeReleaseNULL(report2);
+    OSSafeReleaseNULL(pressureReport);
+    OSSafeReleaseNULL(buttonReport);
     return true;
 }
 static bool onTerminated(void *, void *, IOService *service, IONotifier *) {
@@ -338,10 +344,10 @@ static bool onTerminated(void *, void *, IOService *service, IONotifier *) {
 }
 static IOReturn readDeviceAction(OSObject *, void *arg0, void *, void *, void *) {
     auto *st = static_cast<ReadState *>(arg0);
-    if (!st) return kIOReturnBadArgument;
-    if (st->report5) {
-        const uint64_t ts = st->report5->getTimeStamp();
-        if (OSData *data = st->report5->getDataValue()) {
+    if (!st || !st->profile) return kIOReturnBadArgument;
+    if (st->pressureReport) {
+        const uint64_t ts = st->pressureReport->getTimeStamp();
+        if (OSData *data = st->pressureReport->getDataValue()) {
             const size_t len = data->getLength();
             const uint8_t *bytes = static_cast<const uint8_t *>(data->getBytesNoCopy());
             st->r5Len = static_cast<uint32_t>(len);
@@ -351,7 +357,8 @@ static IOReturn readDeviceAction(OSObject *, void *arg0, void *, void *, void *)
                 for (size_t k = copyLen; k < 8u; ++k) st->r5Sample[k] = 0u;
             }
             uint32_t pressure = 0, raw = 0;
-            if (sheng_pen_ble_decode_pressure_for_pid(st->pid, 5u, bytes, len, &pressure, &raw)) {
+            if (pen_ble_profile_decode_pressure(st->profile, st->profile->pressure_report_id,
+                                                bytes, len, &pressure, &raw)) {
                 st->hasPressure = true;
                 st->pressure = pressure;
                 st->rawPressure = raw;
@@ -359,14 +366,15 @@ static IOReturn readDeviceAction(OSObject *, void *arg0, void *, void *, void *)
             }
         }
     }
-    if (st->report2) {
-        const uint64_t ts2 = st->report2->getTimeStamp();
-        if (OSData *data = st->report2->getDataValue()) {
+    if (st->buttonReport) {
+        const uint64_t ts2 = st->buttonReport->getTimeStamp();
+        if (OSData *data = st->buttonReport->getDataValue()) {
             const size_t len = data->getLength();
             st->r2Len = static_cast<uint32_t>(len);
             uint32_t btns = 0, key = 0;
-            if (sheng_pen_ble_decode_report2(static_cast<const uint8_t *>(data->getBytesNoCopy()),
-                                             len, &btns, &key)) {
+            if (pen_ble_profile_decode_buttons(st->profile,
+                                               static_cast<const uint8_t *>(data->getBytesNoCopy()),
+                                               len, &btns, &key)) {
                 st->hasReport2 = true;
                 st->r2Timestamp = ts2;
                 st->buttons = btns;
@@ -417,8 +425,8 @@ static unsigned sample(uint32_t *outPressure, uint64_t *outTime, uint32_t *outBu
     for (unsigned i = 0; i < count; ++i) {
         local[i] = gSlots[i];
         if (local[i].device) local[i].device->retain();
-        if (local[i].report5) local[i].report5->retain();
-        if (local[i].report2) local[i].report2->retain();
+        if (local[i].pressureReport) local[i].pressureReport->retain();
+        if (local[i].buttonReport) local[i].buttonReport->retain();
     }
     IOLockUnlock(gLock);
     uint32_t pressure = 0, raw = 0, r5Len = 0, r2Len = 0, buttons = 0, key = 0;
@@ -429,9 +437,9 @@ static unsigned sample(uint32_t *outPressure, uint64_t *outTime, uint32_t *outBu
         IOWorkLoop *wl = local[i].device ? local[i].device->getWorkLoop() : nullptr;
         if (!wl) continue;
         ReadState st = {};
-        st.report5 = local[i].report5;
-        st.report2 = local[i].report2;
-        st.pid = local[i].pid;
+        st.profile = local[i].profile;
+        st.pressureReport = local[i].pressureReport;
+        st.buttonReport = local[i].buttonReport;
         if (wl->runAction(&readDeviceAction, local[i].device, &st) == kIOReturnSuccess) {
             if (st.r5Len) r5Len = st.r5Len;
             if (st.r2Len) r2Len = st.r2Len;
@@ -1510,8 +1518,197 @@ def patch_boot_diag(device: Path) -> None:
     )
 
 
+def patch_qca_bluetooth(device: Path) -> None:
+    """Wire opt-in board-agnostic BLE stylus ADV discoverability fixup (UniXNU/QcaBluetooth#13 @ d7c1e9fe6e)."""
+    qbt_dir = device / "drivers/QcaBluetooth"
+    copy_asset(
+        ASSETS / "qbt_ble_adv_fixup.h",
+        qbt_dir / "include/qbt_ble_adv_fixup.h",
+        "qbt_ble_adv_fixup.h",
+    )
+
+    qbt_h = qbt_dir / "include/qbt.h"
+    replace_once(
+        qbt_h,
+        "#include <stdbool.h>\n"
+        "#include <stddef.h>\n"
+        "#include <stdint.h>\n",
+        "#include <stdbool.h>\n"
+        "#include <stddef.h>\n"
+        "#include <stdint.h>\n"
+        "#include \"qbt_ble_adv_fixup.h\"\n",
+        "qbt.h include qbt_ble_adv_fixup.h",
+    )
+    replace_once(
+        qbt_h,
+        "    uint64_t coex_clamps, coex_restores;\n"
+        "    struct qbt_discovery_stats discovery;\n",
+        "    uint64_t coex_clamps, coex_restores;\n"
+        "    uint64_t stylus_adv_rewrites;\n"
+        "    struct qbt_discovery_stats discovery;\n",
+        "qbt.h add stylus_adv_rewrites stat",
+    )
+    replace_once(
+        qbt_h,
+        "bool qbt_coex_clamp_le_scan_cmd(uint8_t *cmd, size_t len, bool coex_active);\n"
+        "#ifdef __cplusplus\n",
+        "bool qbt_coex_clamp_le_scan_cmd(uint8_t *cmd, size_t len, bool coex_active);\n"
+        "#define QBT_STYLUS_ADV_API 1\n"
+        "/* Opt-in board registration for BLE stylus ADV discoverability fixup.\n"
+        " * Register after every successful qbt_boot(), before enabling the service.\n"
+        " * Default OFF: pass a static profile table (profiles, count) and an optional\n"
+        " * dock-MAC callback (fn, ctx) to enable; pass NULL/0 to disable. */\n"
+        "typedef int (*qbt_stylus_adv_target_fn)(void *ctx, uint8_t mac_le[6], uint32_t *profile_idx);\n"
+        "void qbt_set_stylus_adv_config(struct qbt *, const qbt_stylus_adv_profile *profiles,\n"
+        "                               unsigned count, qbt_stylus_adv_target_fn fn, void *ctx);\n"
+        "#ifdef __cplusplus\n",
+        "qbt.h declare QBT_STYLUS_ADV_API & qbt_set_stylus_adv_config",
+    )
+
+    qbt_int = qbt_dir / "src/qbt_internal.h"
+    replace_once(
+        qbt_int,
+        "#include \"qbt.h\"\n"
+        "#ifdef KERNEL\n",
+        "#include \"qbt.h\"\n"
+        "#include \"qbt_ble_adv_fixup.h\"\n"
+        "#ifdef KERNEL\n",
+        "qbt_internal.h include qbt_ble_adv_fixup.h",
+    )
+    replace_once(
+        qbt_int,
+        "    uint16_t coex_swallow_opcode;\n"
+        "    uint8_t trace_command[258]; unsigned trace_command_length;\n",
+        "    uint16_t coex_swallow_opcode;\n"
+        "    const qbt_stylus_adv_profile *stylus_adv_profiles;\n"
+        "    unsigned stylus_adv_profile_count;\n"
+        "    qbt_stylus_adv_target_fn stylus_adv_target;\n"
+        "    void *stylus_adv_ctx;\n"
+        "    qbt_stylus_adv_cache stylus_adv_cache;\n"
+        "    uint8_t trace_command[258]; unsigned trace_command_length;\n",
+        "qbt_internal.h add stylus_adv_* fields to struct qbt",
+    )
+
+    qbt_core = qbt_dir / "src/qbt_core.c"
+    replace_once(
+        qbt_core,
+        "#include \"qbt_internal.h\"\n"
+        "#include <stdarg.h>\n",
+        "#include \"qbt_internal.h\"\n"
+        "#include \"qbt_ble_adv_fixup.h\"\n"
+        "#include <stdarg.h>\n",
+        "qbt_core.c include qbt_ble_adv_fixup.h",
+    )
+    replace_once(
+        qbt_core,
+        "    if (q->service && !q->drop) {\n"
+        "        discovery_event(&q->stats.discovery, e, n);\n"
+        "        q->forward[0] = 4; memcpy(q->forward + 1, e, n);\n"
+        "        q->forward_length = n + 1;\n"
+        "    } else q->stats.unmatched_events++;\n"
+        "}\n"
+        "struct qbt *qbt_create(const struct qbt_platform *p) {\n",
+        "    if (q->service && !q->drop) {\n"
+        "        discovery_event(&q->stats.discovery, e, n);\n"
+        "        q->forward[0] = 4;\n"
+        "        unsigned out_len = n;\n"
+        "        bool rewrote = false;\n"
+        "        if (q->stylus_adv_profiles && q->stylus_adv_profile_count &&\n"
+        "            n >= 4u && e[0] == 0x3eu && (e[2] == 0x02u || e[2] == 0x0du)) {\n"
+        "            qbt_stylus_adv_target target = {0};\n"
+        "            if (q->stylus_adv_target) {\n"
+        "                uint32_t pidx = 0;\n"
+        "                if (q->stylus_adv_target(q->stylus_adv_ctx, target.mac_le, &pidx)) {\n"
+        "                    target.has_mac = true;\n"
+        "                    target.profile_idx = pidx;\n"
+        "                }\n"
+        "            }\n"
+        "            unsigned fixed_len = 0;\n"
+        "            if (qbt_ble_adv_fixup_event(e, n, q->forward + 1,\n"
+        "                                        (unsigned)(sizeof(q->forward) - 1u),\n"
+        "                                        q->stylus_adv_profiles, q->stylus_adv_profile_count,\n"
+        "                                        &target, &q->stylus_adv_cache, &fixed_len)) {\n"
+        "                out_len = fixed_len;\n"
+        "                rewrote = true;\n"
+        "                q->stats.stylus_adv_rewrites++;\n"
+        "            }\n"
+        "        }\n"
+        "        if (!rewrote) memcpy(q->forward + 1, e, n);\n"
+        "        q->forward_length = out_len + 1u;\n"
+        "    } else q->stats.unmatched_events++;\n"
+        "}\n"
+        "void qbt_set_stylus_adv_config(struct qbt *q, const qbt_stylus_adv_profile *profiles,\n"
+        "                               unsigned count, qbt_stylus_adv_target_fn fn, void *ctx) {\n"
+        "    if (!q) return;\n"
+        "    q->stylus_adv_profiles = (profiles && count) ? profiles : NULL;\n"
+        "    q->stylus_adv_profile_count = (profiles && count) ? count : 0u;\n"
+        "    q->stylus_adv_target = fn;\n"
+        "    q->stylus_adv_ctx = ctx;\n"
+        "    memset(&q->stylus_adv_cache, 0, sizeof(q->stylus_adv_cache));\n"
+        "}\n"
+        "struct qbt *qbt_create(const struct qbt_platform *p) {\n",
+        "qbt_core.c wire LE Meta 0x02/0x0D fixup hook & qbt_set_stylus_adv_config",
+    )
+
+
+def patch_bluetooth_probe(device: Path) -> None:
+    """Register Focus Pen BLE ADV profile after qbt_boot() when touch-pen=1..6 (AloneAtWar/UniXNU-sheng#1 @ 78c379e9a0)."""
+    bt = device / "package/BluetoothProbe.cpp"
+
+    replace_once(
+        bt,
+        "    e=stopEngine();if(e)return e;\n"
+        "    return prepareEngine();\n"
+        "}\n"
+        "int powerOn() {\n",
+        "    e=stopEngine();if(e)return e;\n"
+        "    return prepareEngine();\n"
+        "}\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX && defined(QBT_STYLUS_ADV_API) && QBT_STYLUS_ADV_API >= 1\n"
+        "#define SHENG_STYLUS_ADV_ENABLED 1\n"
+        "extern \"C\" int sheng_pen_ble_adv_target(uint8_t mac_le[6], uint32_t *profile_idx) __attribute__((weak_import));\n"
+        "static const qbt_stylus_adv_profile kShengStylusAdvProfiles[] = {\n"
+        "    /* [0] Xiaomi Focus Pen (M80p & Pro revisions) — matched by raw name prefix or docked MAC */\n"
+        "    {\n"
+        "        \"Xiaomi Focus Pen\",\n"
+        "        0x03c2u,\n"
+        "        0x1812u,\n"
+        "        0x06u,\n"
+        "        QBT_STYLUS_ADDR_TYPE_ANY,\n"
+        "        {0u, 0u, 0u},\n"
+        "        \"Xiaomi Focus Pen\",\n"
+        "    },\n"
+        "};\n"
+        "static int shengStylusAdvTarget(void *, uint8_t mac_le[6], uint32_t *profile_idx) {\n"
+        "    return &sheng_pen_ble_adv_target ? sheng_pen_ble_adv_target(mac_le, profile_idx) : 0;\n"
+        "}\n"
+        "#endif\n"
+        "int powerOn() {\n",
+        "BluetoothProbe.cpp define Focus Pen BLE ADV profile & dock-MAC bridge",
+    )
+
+    replace_once(
+        bt,
+        "    e=qbt_boot(bt.core,3200000,bt.address);bt.initializing=false;\n"
+        "    if(bt.log>=2) {\n",
+        "    e=qbt_boot(bt.core,3200000,bt.address);bt.initializing=false;\n"
+        "    // qbt_boot clears board registrations on every controller startup.\n"
+        "#ifdef SHENG_STYLUS_ADV_ENABLED\n"
+        "    unsigned penAdvMode = 0;\n"
+        "    if (!e && PE_parse_boot_argn(\"touch-pen\", &penAdvMode, sizeof(penAdvMode)) &&\n"
+        "        penAdvMode >= 1u && penAdvMode <= 6u) {\n"
+        "        qbt_set_stylus_adv_config(bt.core, kShengStylusAdvProfiles,\n"
+        "                                  (unsigned)(sizeof(kShengStylusAdvProfiles) / sizeof(kShengStylusAdvProfiles[0])),\n"
+        "                                  shengStylusAdvTarget, nullptr);\n"
+        "    }\n"
+        "#endif\n"
+        "    if(bt.log>=2) {\n",
+        "BluetoothProbe.cpp register Focus Pen ADV profile after qbt_boot()",
+    )
+
+
 def patch_sheng_battery(device: Path) -> None:
-    """Wire ShengPenPower.h (PMIC GLINK 0x53..0x5b -> ShengPenState IORegistry dict) into ShengBattery.cpp."""
+    """Wire ShengPenPower.h (PMIC GLINK 0x53..0x5b -> ShengPenState IORegistry dict) & docked MAC latch into ShengBattery.cpp."""
     copy_asset(ASSETS / "ShengPenPower.h", device / "package/ShengPenPower.h", "ShengPenPower.h")
 
     bat = device / "package/ShengBattery.cpp"
@@ -1524,6 +1721,17 @@ def patch_sheng_battery(device: Path) -> None:
         "#include \"ShengPenPower.h\"\n"
         "#endif\n",
         "ShengBattery.cpp include ShengPenPower.h",
+    )
+
+    replace_once(
+        bat,
+        "volatile uint32_t gPanReenablePending = 0;\n",
+        "volatile uint32_t gPanReenablePending = 0;\n"
+        "// Latched 48-bit Focus Pen BLE MAC (low32 | (high16 << 32) | (1 << 48) valid).\n"
+        "// Retained across undocking so QcaBluetooth's BLE ADV fixup still matches the\n"
+        "// pen while lifted off the magnetic dock to advertise and pair.\n"
+        "uint64_t gLatchedPenMac = 0;\n",
+        "ShengBattery.cpp add atomic gLatchedPenMac state",
     )
 
     replace_once(
@@ -1561,6 +1769,14 @@ def patch_sheng_battery(device: Path) -> None:
         "        }\n"
         "        setProperty(\"ShengPenState\", dict);\n"
         "        dict->release();\n"
+        "        const unsigned macMask = (1u << PenMacLow) | (1u << PenMacHigh);\n"
+        "        if ((penPower.valid & macMask) == macMask) {\n"
+        "            const uint64_t low = penPower.value[PenMacLow] & 0xffffffffull;\n"
+        "            const uint64_t high = penPower.value[PenMacHigh] & 0xffffull;\n"
+        "            if (low || high) {\n"
+        "                __atomic_store_n(&gLatchedPenMac, (1ull << 48) | (high << 32) | low, __ATOMIC_RELEASE);\n"
+        "            }\n"
+        "        }\n"
         "        const uint32_t hallBits = (((penPower.valid >> PenHall3) & 1u) ? (penPower.value[PenHall3] & 0xffffu) : 0xffffu) |\n"
         "            ((((penPower.valid >> PenHall4) & 1u) ? (penPower.value[PenHall4] & 0xffffu) : 0xffffu) << 16);\n"
         "        if (hallBits != penLastHall) {\n"
@@ -1577,7 +1793,7 @@ def patch_sheng_battery(device: Path) -> None:
         "        }\n"
         "        sender->setTimeoutMS(kPenPollMs);\n"
         "    }\n",
-        "ShengBattery.cpp add ShengPenPower members, publishPenState & penAction",
+        "ShengBattery.cpp add ShengPenPower members, publishPenState, MAC latch & penAction",
     )
 
     replace_once(
@@ -1726,6 +1942,38 @@ def patch_sheng_battery(device: Path) -> None:
         "        }\n"
         "#endif\n",
         "ShengBattery.cpp initialize penTimer when touch-pen != 0",
+    )
+
+    replace_once(
+        bat,
+        "extern \"C\" void sheng_battery_pan_reenable(void) {\n"
+        "    __atomic_store_n(&gPanReenablePending, 1u, __ATOMIC_RELEASE);\n"
+        "    IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);\n"
+        "    if (event) event->interruptOccurred(nullptr, nullptr, 0);\n"
+        "}\n",
+        "extern \"C\" void sheng_battery_pan_reenable(void) {\n"
+        "    __atomic_store_n(&gPanReenablePending, 1u, __ATOMIC_RELEASE);\n"
+        "    IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);\n"
+        "    if (event) event->interruptOccurred(nullptr, nullptr, 0);\n"
+        "}\n"
+        "\n"
+        "// Returns the last valid docked Focus Pen BLE MAC in HCI little-endian wire order\n"
+        "// for QcaBluetooth's kernel BLE advertising discoverability fixup.\n"
+        "extern \"C\" int sheng_pen_ble_adv_target(uint8_t mac_le[6], uint32_t *profile_idx) {\n"
+        "    const uint64_t packed = __atomic_load_n(&gLatchedPenMac, __ATOMIC_ACQUIRE);\n"
+        "    if (!(packed & (1ull << 48))) return 0;\n"
+        "    if (mac_le) {\n"
+        "        mac_le[0] = (uint8_t)(packed & 0xffu);\n"
+        "        mac_le[1] = (uint8_t)((packed >> 8) & 0xffu);\n"
+        "        mac_le[2] = (uint8_t)((packed >> 16) & 0xffu);\n"
+        "        mac_le[3] = (uint8_t)((packed >> 24) & 0xffu);\n"
+        "        mac_le[4] = (uint8_t)((packed >> 32) & 0xffu);\n"
+        "        mac_le[5] = (uint8_t)((packed >> 40) & 0xffu);\n"
+        "    }\n"
+        "    if (profile_idx) *profile_idx = 0u;\n"
+        "    return 1;\n"
+        "}\n",
+        "ShengBattery.cpp export sheng_pen_ble_adv_target dock-MAC callback",
     )
 
 
@@ -1902,6 +2150,8 @@ def main() -> int:
     device = args.device.resolve()
     patch_novatek(device)
     patch_sheng_hid_input(device)
+    patch_qca_bluetooth(device)
+    patch_bluetooth_probe(device)
     patch_hid_probe(device)
     patch_touch_probe(device)
     patch_boot_diag(device)

@@ -3,6 +3,8 @@
 //   - TouchPen.h (4-plane 0x1d decoder, M80p tilt LUT, PalmCooldown)
 //   - TouchPenStroke.h (hover/contact/lift/edge-hold & adaptive BLE cadence)
 //   - PenBlePressure.h (15B prefixed, 14B unprefixed incl. low-byte=0x05, 3B, 2B, P81c, invalid)
+//   - PenBleProfile.h (table-driven M80p / P81c / custom stylus profile matching & decoding)
+//   - qbt_ble_adv_fixup.h (LE Meta 0x02/0x0D ADV discoverability fixup, SCAN_RSP learning, ShengBattery MAC LE)
 //   - ShengPenPower.h (PMIC GLINK 0x53..0x5b encode/decode, double-MAC guard, timeout)
 //   - penDescriptor byte-level USB HID report descriptor validation
 
@@ -14,6 +16,8 @@
 #include <vector>
 
 #include "../assets/stylus-m80p/PenBlePressure.h"
+#include "../assets/stylus-m80p/PenBleProfile.h"
+#include "../assets/stylus-m80p/qbt_ble_adv_fixup.h"
 #include "../assets/stylus-m80p/ShengPenHidCore.h"
 #include "../assets/stylus-m80p/ShengPenPower.h"
 #include "../assets/stylus-m80p/TouchPen.h"
@@ -777,17 +781,164 @@ static void test_pen_hid_descriptor() {
            reportId, totalInputBits / 8u);
 }
 
+static void test_pen_ble_profile() {
+    const PenBleProfile *m80p = pen_ble_profile_match(SHENG_PEN_VID_XIAOMI_BT, SHENG_PEN_PID_FOCUS_M80P);
+    const PenBleProfile *p81c = pen_ble_profile_match(SHENG_PEN_VID_XIAOMI_BT, SHENG_PEN_PID_FOCUS_PRO_P81C);
+    assert(m80p != nullptr && p81c != nullptr);
+    assert(pen_ble_profile_match(0x1234u, 0x5678u) == nullptr);
+    assert(pen_ble_profile_match_in(nullptr, 2u, SHENG_PEN_VID_XIAOMI_BT, SHENG_PEN_PID_FOCUS_M80P) == nullptr);
+
+    // 1. M80p 14-byte unprefixed payload whose pressure low byte == 0x05 (261 = 0x0105)
+    uint8_t r5_14[14] = {0x05, 0x01, 0x99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t p = 0, raw = 0;
+    assert(pen_ble_profile_decode_pressure(m80p, 5u, r5_14, sizeof(r5_14), &p, &raw) == 1);
+    assert(raw == 261u && p == 261u);
+
+    // 2. M80p 15-byte prefixed payload & wrong prefix rejection
+    uint8_t r5_15[15] = {0x05, 0xAB, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    assert(pen_ble_profile_decode_pressure(m80p, 5u, r5_15, sizeof(r5_15), &p, &raw) == 1);
+    assert(raw == 2219u && p == 2219u);
+    r5_15[0] = 0x04;
+    assert(pen_ble_profile_decode_pressure(m80p, 5u, r5_15, sizeof(r5_15), &p, &raw) == 0);
+
+    // 3. P81c 15-byte max pressure (16383 -> 8191) & half pressure (8192 -> 4095)
+    uint8_t p81_max[15] = {0x05, 0xff, 0x3f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    assert(pen_ble_profile_decode_pressure(p81c, 5u, p81_max, sizeof(p81_max), &p, &raw) == 1);
+    assert(raw == 16383u && p == 8191u);
+    uint8_t p81_half[15] = {0x05, 0x00, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    assert(pen_ble_profile_decode_pressure(p81c, 5u, p81_half, sizeof(p81_half), &p, &raw) == 1);
+    assert(raw == 8192u && p == 4095u);
+
+    // 4. Custom future stylus profile (4095 max, Report 7 pressure, Report 3 buttons)
+    const PenBleProfile custom[2] = {
+        kPenBleProfiles[0],
+        {"Custom Pen 4096", 0x2717u, 0x9001u, 7u, 10u, 4095u, 3u, 0x4fu, 0x50u, 0u},
+    };
+    const PenBleProfile *cp = pen_ble_profile_match_in(custom, 2u, 0x2717u, 0x9001u);
+    assert(cp != nullptr);
+    uint8_t c_r7[3] = {0x07, 0xff, 0x0f};
+    assert(pen_ble_profile_decode_pressure(cp, 7u, c_r7, sizeof(c_r7), &p, &raw) == 1);
+    assert(raw == 4095u && p == 8191u);
+
+    // Bare 3-byte profile where data[0] == report_id must still read data[0..1]
+    PenBleProfile tiny = *cp;
+    tiny.pressure_payload_bytes = 3u;
+    uint8_t bare3[3] = {7u, 1u, 0u};
+    assert(pen_ble_profile_decode_pressure(&tiny, 7u, bare3, 3u, &p, &raw) == 1 && raw == 263u);
+
+    // Edge rejections: expected < 2, size < 2, wrong length, wrong report_id
+    tiny.pressure_payload_bytes = 1u;
+    assert(pen_ble_profile_decode_pressure(&tiny, 7u, bare3, 1u, &p, &raw) == 0);
+    assert(pen_ble_profile_decode_pressure(cp, 7u, bare3, 1u, &p, &raw) == 0);
+    assert(pen_ble_profile_decode_pressure(cp, 7u, p81_max, 15u, &p, &raw) == 0);
+    assert(pen_ble_profile_decode_pressure(cp, 5u, c_r7, sizeof(c_r7), &p, &raw) == 0);
+
+    // 5. Button decoding (prefixed & unprefixed, M80p & custom)
+    uint32_t btns = 0, key = 0;
+    uint8_t m_btn[2] = {0x02, 0x4e};
+    assert(pen_ble_profile_decode_buttons(m80p, m_btn, sizeof(m_btn), &btns, &key) == 1);
+    assert(btns == SHENG_PEN_BTN_LOWER && key == SHENG_PEN_KEY_LOWER);
+    uint8_t c_r3[3] = {0x03, 0x4fu, 0x50u};
+    assert(pen_ble_profile_decode_buttons(cp, c_r3, sizeof(c_r3), &btns, &key) == 1);
+    assert(btns == (SHENG_PEN_BTN_LOWER | SHENG_PEN_BTN_UPPER) && key == 0x4fu);
+    assert(pen_ble_profile_decode_buttons(nullptr, c_r3, sizeof(c_r3), &btns, &key) == 0);
+
+    printf("[PASS] test_pen_ble_profile\n");
+}
+
+static void test_qbt_ble_adv_fixup_and_mac_endianness() {
+    // 1. Verify ShengBattery gLatchedPenMac packing matches HCI little-endian wire order & OUI MSB order.
+    // Display MAC: 02:05:04:03:40:01 -> PenMacHigh = 0x00000205, PenMacLow = 0x04034001.
+    const uint32_t penMacHigh = 0x00000205u;
+    const uint32_t penMacLow  = 0x04034001u;
+    const uint64_t packed = (1ull << 48) | ((uint64_t)(penMacHigh & 0xffffu) << 32) | (uint64_t)penMacLow;
+    uint8_t mac_le[6] = {
+        (uint8_t)(packed & 0xffu),
+        (uint8_t)((packed >> 8) & 0xffu),
+        (uint8_t)((packed >> 16) & 0xffu),
+        (uint8_t)((packed >> 24) & 0xffu),
+        (uint8_t)((packed >> 32) & 0xffu),
+        (uint8_t)((packed >> 40) & 0xffu),
+    };
+    const uint8_t expected_le[6] = {0x01, 0x40, 0x03, 0x04, 0x05, 0x02};
+    assert(memcmp(mac_le, expected_le, 6u) == 0);
+    const uint8_t expected_oui[3] = {0x02, 0x05, 0x04};
+    assert(qbt_adv_oui_matches_le(mac_le, expected_oui));
+
+    // 2. Board profile matching AloneAtWar/UniXNU-sheng#1 (BluetoothProbe.cpp).
+    static const qbt_stylus_adv_profile kShengProfile[1] = {
+        {
+            "Xiaomi Focus Pen",
+            0x03c2u,
+            0x1812u,
+            0x06u,
+            QBT_STYLUS_ADDR_TYPE_ANY,
+            {0u, 0u, 0u},
+            "Xiaomi Focus Pen",
+        },
+    };
+
+    // Legacy LE Advertising Report (0x02) ADV_IND matched by latched dock MAC.
+    uint8_t in[64] = {};
+    const uint8_t raw_ad[6] = {0x05, 0xff, 0x8f, 0x03, 0x01, 0x02};
+    in[0] = 0x3e;
+    in[1] = (uint8_t)(2 + 10 + sizeof(raw_ad));
+    in[2] = 0x02; in[3] = 0x01; in[4] = 0x00; in[5] = 0x00;
+    memcpy(in + 6, mac_le, 6u);
+    in[12] = (uint8_t)sizeof(raw_ad);
+    memcpy(in + 13, raw_ad, sizeof(raw_ad));
+    in[13 + sizeof(raw_ad)] = 0xc4u;
+
+    qbt_stylus_adv_target target = {};
+    target.has_mac = true;
+    target.profile_idx = 0u;
+    memcpy(target.mac_le, mac_le, 6u);
+
+    uint8_t out[260] = {};
+    unsigned out_len = 0;
+
+    // Default OFF (NULL/0 profiles) never rewrites.
+    assert(!qbt_ble_adv_fixup_event(in, 2u + in[1], out, sizeof(out), nullptr, 0u, &target, nullptr, &out_len));
+
+    // Enabled: rewrites ADV_IND to 29-byte discoverable HID payload (Flags 0x06, UUID 0x1812, Appearance 0x03C2, Name).
+    assert(qbt_ble_adv_fixup_event(in, 2u + in[1], out, sizeof(out), kShengProfile, 1u, &target, nullptr, &out_len));
+    assert(out[0] == 0x3e && out[2] == 0x02 && out[12] == 29u && out[1] + 2u == out_len);
+    assert(out[13] == 0x02 && out[14] == 0x01 && out[15] == 0x06);
+    assert(out[16] == 0x03 && out[17] == 0x03 && out[18] == 0x12 && out[19] == 0x18);
+    assert(out[20] == 0x03 && out[21] == 0x19 && out[22] == 0xc2 && out[23] == 0x03);
+    assert(out[24] == 0x11 && out[25] == 0x09 && memcmp(out + 26, "Xiaomi Focus Pen", 16) == 0);
+    assert(out[13 + 29] == 0xc4u);
+
+    // 3. Anonymous address (0xFF) must never match dock MAC or OUI or populate MAC cache.
+    qbt_stylus_adv_cache cache = {};
+    assert(qbt_adv_match_profile(kShengProfile, 1u, &target, &cache, 0xffu, mac_le, nullptr, 0u) == nullptr);
+    assert(qbt_adv_match_profile(kShengProfile, 1u, &target, &cache, 0x00u, mac_le, nullptr, 0u) == &kShengProfile[0]);
+
+    // 4. Oversized name length clamp (avail <= 254 -> AD length byte <= 255, no uint8_t wraparound).
+    char longName[256];
+    memset(longName, 'X', sizeof(longName));
+    longName[255] = '\0';
+    qbt_stylus_adv_profile longProf = {longName, 0u, 0u, 0u, QBT_STYLUS_ADDR_TYPE_ANY, {0u, 0u, 0u}, nullptr};
+    uint8_t bigOut[300] = {};
+    assert(qbt_adv_build_payload(&longProf, true, bigOut, sizeof(bigOut)) == 256u);
+    assert(bigOut[0] == 255u && bigOut[1] == 0x08u);
+
+    printf("[PASS] test_qbt_ble_adv_fixup_and_mac_endianness\n");
+}
+
 int main() {
     test_touch_pen_decode_and_tilt();
     test_palm_cooldown();
     test_pen_ble_pressure();
     test_pen_ble_report2();
+    test_pen_ble_profile();
+    test_qbt_ble_adv_fixup_and_mac_endianness();
     test_sheng_pen_hid_core();
     test_pen_stroke_state_machine();
     test_pen_stroke_phase18_feel();
     test_pen_stroke_phase18_1_stabilization();
     test_sheng_pen_power();
     test_pen_hid_descriptor();
-    printf("ALL STYLUS M80P HOST TESTS PASSED (10/10)\n");
+    printf("ALL STYLUS M80P HOST TESTS PASSED (12/12)\n");
     return 0;
 }
