@@ -134,6 +134,9 @@ def main() -> int:
     # XNU entry-probe squares while keeping panic_screen and _panic_trap_to_debugger 100% intact.
     patch_suppress_entry_probe_squares(args.unixnu)
 
+    # 7. Fix v1.1.2 single-layer dpu-layers=1 verify_swap regression (A1/A2/A3, zero regression on dpu-layers=4)
+    patch_dpu_single_layer_fix(args.device)
+
     # Sanity verification of capacity math
     cap_bytes = (MACOS_LAST_LBA - MACOS_FIRST_LBA + 1) * 4096
     expected_bytes = 256 * 1024**3
@@ -883,6 +886,328 @@ def patch_online_keyboard_auth(device: Path) -> None:
         "    _dst.write_bytes(_raw)\n"
         "    print(f'Staged devauth online key SFS: {_dst} ({len(_raw)} bytes)')\n",
         "stage-devauth-firmware.py stage devauth_40000002.sfs from UNIXNU_DEVAUTH_ONLINE_KEY_B64",
+    )
+
+
+def patch_dpu_single_layer_fix(device: Path) -> None:
+    """Fix v1.1.2 single-layer dpu-layers=1 verify_swap regression without affecting dpu-layers=4.
+
+    - A1 (package/BootWatchdogPolicy.c): in-place blanking of ',WindowServer' in PE_builtin_boot_args
+      when dpu-layers<=1 or dpu-scanout<2 before launchd execs, leaving all 16 other vmm-hide daemons
+      and all trailing built-in boot-args intact at their original addresses.
+    - A2 (package/display/ShengDpu9Layers.inc): preserve IOMFBDisableFlip in publishSingleLayerFallback().
+    - A3 (package/display/GopFramebuffer.patch + scripts/sheng_dpu9_frontend.py): route single-layer
+      tryStageNext(), kickOnce(), and validateSwap() through nativeSurfaceStride() for single-plane '&BGA'.
+    """
+    # A1: package/BootWatchdogPolicy.c
+    watchdog_c = device / "package/BootWatchdogPolicy.c"
+    replace_once(
+        watchdog_c,
+        "static int job_in_list(const char *list,const char *start,size_t len) {\n"
+        " for(const char *p=list;*p;) {\n"
+        "  const char *q=p;while(*q && *q!=',')++q;\n"
+        "  if((size_t)(q-p)==len && !memcmp(p,start,len))return 1;\n"
+        "  p=*q?q+1:q;\n"
+        " }\n"
+        " return 0;\n"
+        "}\n"
+        "\n"
+        "int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {\n"
+        "#ifdef KERNEL\n"
+        " extern void sheng_wait_display_ready(uint32_t timeout_ms) __attribute__((weak_import));\n"
+        " if (&sheng_wait_display_ready) sheng_wait_display_ready(3000u);\n"
+        "#endif\n",
+        "static int job_in_list(const char *list,const char *start,size_t len) {\n"
+        " for(const char *p=list;*p;) {\n"
+        "  const char *q=p;while(*q && *q!=',')++q;\n"
+        "  if((size_t)(q-p)==len && !memcmp(p,start,len))return 1;\n"
+        "  p=*q?q+1:q;\n"
+        " }\n"
+        " return 0;\n"
+        "}\n"
+        "\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        'static const char vmm_hide_ws[] __attribute__((section("__DATA_CONST,__const"))) = ",WindowServer";\n'
+        "// Single-layer mode (dpu-layers<=1 or dpu-scanout<2) has no GPLite multi-plane backend:\n"
+        "// unhide WindowServer in-place before launchd starts so CADeviceIsVirtualized stays 1 while\n"
+        "// the other 16 vmm-hide daemons remain active and no other built-in token moves in memory.\n"
+        "static void sheng_unhide_windowserver_in_builtin_args(char *args) {\n"
+        " const size_t needle=sizeof(vmm_hide_ws)-1;\n"
+        " const size_t len=strlen(args);\n"
+        " for(size_t i=0;i+needle<=len;++i) {\n"
+        "  if(!memcmp(args+i,vmm_hide_ws,needle) && (args[i+needle]==' ' || args[i+needle]=='\\0')) {\n"
+        "   memset(args+i,' ',needle);\n"
+        "   return;\n"
+        "  }\n"
+        " }\n"
+        "}\n"
+        "#endif\n"
+        "\n"
+        "int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {\n"
+        "#ifdef KERNEL\n"
+        " extern void sheng_wait_display_ready(uint32_t timeout_ms) __attribute__((weak_import));\n"
+        " if (&sheng_wait_display_ready) sheng_wait_display_ready(3000u);\n"
+        "#endif\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        " unsigned dpu_layers=0,dpu_scanout=2;\n"
+        ' if((PE_parse_boot_argn("dpu-layers",&dpu_layers,sizeof(dpu_layers)) && dpu_layers<=1u) ||\n'
+        '    (PE_parse_boot_argn("dpu-scanout",&dpu_scanout,sizeof(dpu_scanout)) && dpu_scanout<2u))\n'
+        "  sheng_unhide_windowserver_in_builtin_args(PE_builtin_boot_args);\n"
+        "#endif\n",
+        "BootWatchdogPolicy.c unhide WindowServer in single-layer mode",
+    )
+
+    # A1 host tests: scripts/check-boot-watchdog-policy.py
+    watchdog_test = device / "scripts/check-boot-watchdog-policy.py"
+    replace_once(
+        watchdog_test,
+        'static int setup_arg,reset_arg,lite_arg,unlink_error,unlinks;static char unlinked[2][128];static char enable_arg[200];\n'
+        'static int PE_parse_boot_argn(const char *key,void *out,int n){if(!strcmp(key,"lite")){assert(n==4);memcpy(out,&lite_arg,4);return lite_arg!=0;}if(!strcmp(key,"setup")){assert(n==4);memcpy(out,&setup_arg,4);return setup_arg!=0;}if(!strcmp(key,"data-reset")){assert(n==4);memcpy(out,&reset_arg,4);return reset_arg!=0;}if(!strcmp(key,"disable-jobs")){assert(n==200);memcpy(out,jobs,200);return jobs[0]!=0;}if(!strcmp(key,"enable-jobs")){assert(n==200);memcpy(out,enable_arg,200);return enable_arg[0]!=0;}assert(!strcmp(key,"disable-watchdogd")&&n==4);memcpy(out,&enabled,4);return enabled!=0;}\n',
+        'static int setup_arg,reset_arg,lite_arg,unlink_error,unlinks,dpu_layers_set,dpu_scanout_set;static unsigned dpu_layers_arg,dpu_scanout_arg;static char unlinked[2][128];static char enable_arg[200];\n'
+        'static int PE_parse_boot_argn(const char *key,void *out,int n){if(!strcmp(key,"dpu-layers")){assert(n==4);memcpy(out,&dpu_layers_arg,4);return dpu_layers_set!=0;}if(!strcmp(key,"dpu-scanout")){assert(n==4);memcpy(out,&dpu_scanout_arg,4);return dpu_scanout_set!=0;}if(!strcmp(key,"lite")){assert(n==4);memcpy(out,&lite_arg,4);return lite_arg!=0;}if(!strcmp(key,"setup")){assert(n==4);memcpy(out,&setup_arg,4);return setup_arg!=0;}if(!strcmp(key,"data-reset")){assert(n==4);memcpy(out,&reset_arg,4);return reset_arg!=0;}if(!strcmp(key,"disable-jobs")){assert(n==200);memcpy(out,jobs,200);return jobs[0]!=0;}if(!strcmp(key,"enable-jobs")){assert(n==200);memcpy(out,enable_arg,200);return enable_arg[0]!=0;}assert(!strcmp(key,"disable-watchdogd")&&n==4);memcpy(out,&enabled,4);return enabled!=0;}\n',
+        "check-boot-watchdog-policy.py mock dpu-layers and dpu-scanout boot-args",
+    )
+    wt_text = watchdog_test.read_text(encoding="utf-8")
+    old_reset = "static void reset(void){enabled=1;jobs[0]=0;calls=opens=closes=md_error=open_error=short_write=chown_error=bad_owner=close_error=marker_exists=0;written_size=0;setup_arg=reset_arg=lite_arg=unlink_error=unlinks=0;enable_arg[0]=0;}"
+    new_reset = "static void reset(void){enabled=1;jobs[0]=0;calls=opens=closes=md_error=open_error=short_write=chown_error=bad_owner=close_error=marker_exists=0;written_size=0;setup_arg=reset_arg=lite_arg=unlink_error=unlinks=dpu_layers_set=dpu_scanout_set=0;dpu_layers_arg=0;dpu_scanout_arg=2;enable_arg[0]=0;}"
+    if new_reset in wt_text:
+        print(f"[SKIP] {watchdog_test}: reset dpu_layers/dpu_scanout state already applied")
+    else:
+        if wt_text.count(old_reset) != 2:
+            raise SystemExit(f"ERROR: {watchdog_test}: expected 2 reset() definitions, found {wt_text.count(old_reset)}")
+        watchdog_test.write_text(wt_text.replace(old_reset, new_reset), encoding="utf-8", newline="\n")
+        print(f"[OK]   {watchdog_test}: reset dpu_layers/dpu_scanout state")
+    replace_once(
+        watchdog_test,
+        " /* Full lite=2 + maximum legal disable-jobs + enable-jobs fits cleanly in policy[6144] with intact XML tail. */\n"
+        " reset();lite_arg=2;\n"
+        " for(unsigned i=0;i<199;++i){jobs[i]=(i&1)?',':(char)('a'+(i/2)%26);enable_arg[i]=(i&1)?',':(char)('A'+(i/2)%26);}\n"
+        " jobs[199]=0;enable_arg[199]=0;\n"
+        " assert(!run()&&written_size>2048&&written_size<sizeof(policy)&&!strcmp((char*)written_data+written_size-strlen(policy_tail),policy_tail));\n"
+        " return 0;\n",
+        " /* Full lite=2 + maximum legal disable-jobs + enable-jobs fits cleanly in policy[6144] with intact XML tail. */\n"
+        " reset();lite_arg=2;\n"
+        " for(unsigned i=0;i<199;++i){jobs[i]=(i&1)?',':(char)('a'+(i/2)%26);enable_arg[i]=(i&1)?',':(char)('A'+(i/2)%26);}\n"
+        " jobs[199]=0;enable_arg[199]=0;\n"
+        " assert(!run()&&written_size>2048&&written_size<sizeof(policy)&&!strcmp((char*)written_data+written_size-strlen(policy_tail),policy_tail));\n"
+        " /* Default (dpu-layers unset or >=2) keeps WindowServer in vmm-hide; single-layer (dpu-layers<=1 or dpu-scanout<2) removes it in-place. */\n"
+        " char saved_args[sizeof(PE_builtin_boot_args)];\n"
+        " memcpy(saved_args,PE_builtin_boot_args,sizeof(saved_args));\n"
+        ' const char *orig_gpu=strstr(PE_builtin_boot_args," gpu-owned-coherent=1 ");\n'
+        ' assert(orig_gpu && strstr(PE_builtin_boot_args,",WindowServer "));\n'
+        ' reset();dpu_layers_set=1;dpu_layers_arg=4;assert(!run()&&strstr(PE_builtin_boot_args,",WindowServer "));\n'
+        ' reset();dpu_layers_set=1;dpu_layers_arg=1;assert(!run()&&!strstr(PE_builtin_boot_args,"WindowServer")&&strstr(PE_builtin_boot_args,"WeatherWidget ")&&strstr(PE_builtin_boot_args," gpu-owned-coherent=1 ")==orig_gpu);\n'
+        " memcpy(PE_builtin_boot_args,saved_args,sizeof(saved_args));\n"
+        ' reset();dpu_layers_set=1;dpu_layers_arg=0;assert(!run()&&!strstr(PE_builtin_boot_args,"WindowServer")&&strstr(PE_builtin_boot_args," gpu-owned-coherent=1 ")==orig_gpu);\n'
+        " memcpy(PE_builtin_boot_args,saved_args,sizeof(saved_args));\n"
+        ' reset();dpu_scanout_set=1;dpu_scanout_arg=1;assert(!run()&&!strstr(PE_builtin_boot_args,"WindowServer")&&strstr(PE_builtin_boot_args," gpu-owned-coherent=1 ")==orig_gpu);\n'
+        " memcpy(PE_builtin_boot_args,saved_args,sizeof(saved_args));\n"
+        ' reset();dpu_scanout_set=1;dpu_scanout_arg=2;assert(!run()&&strstr(PE_builtin_boot_args,",WindowServer "));\n'
+        " return 0;\n",
+        "check-boot-watchdog-policy.py test single-layer WindowServer unhide",
+    )
+
+    # A1 host tests: scripts/check-vmm-hide-policy-host.py
+    vmm_test = device / "scripts/check-vmm-hide-policy-host.py"
+    replace_once(
+        vmm_test,
+        "    src = (PACKAGE / 'BootWatchdogPolicy.c').read_text()\n"
+        "    decl = src[src.index('char PE_builtin_boot_args[]'):src.index('static char policy')]\n",
+        "    src = (PACKAGE / 'BootWatchdogPolicy.c').read_text()\n"
+        "    decl = src[src.index('char PE_builtin_boot_args[]'):src.index('static char policy')]\n"
+        "    unhide_start = src.index('static const char vmm_hide_ws[]')\n"
+        "    unhide_end = src.index('int sheng_boot_watchdog_policy(')\n"
+        "    unhide_fn = '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\\n' + src[unhide_start:unhide_end]\n",
+        "check-vmm-hide-policy-host.py extract sheng_unhide_windowserver_in_builtin_args",
+    )
+    replace_once(
+        vmm_test,
+        "            body = ['#include <assert.h>', '#include <stdbool.h>', '#include <stdio.h>', '#include <string.h>', decl]\n",
+        "            body = ['#include <assert.h>', '#include <stdbool.h>', '#include <stddef.h>', '#include <stdio.h>', '#include <string.h>', decl, unhide_fn]\n",
+        "check-vmm-hide-policy-host.py include stddef.h and unhide helper",
+    )
+    replace_once(
+        vmm_test,
+        '    printf("vmm-hide: %zu of 255 bytes\\n", len);\n'
+        "#else\n",
+        '    printf("vmm-hide: %zu of 255 bytes\\n", len);\n'
+        "    /* Single-layer mode (dpu-layers<=1 or dpu-scanout<2) strips WindowServer in-place while keeping all other 16 daemons and trailing args. */\n"
+        "    char single_args[sizeof(PE_builtin_boot_args)];\n"
+        "    memcpy(single_args, PE_builtin_boot_args, sizeof(single_args));\n"
+        '    const ptrdiff_t gpu_off = strstr(PE_builtin_boot_args, " gpu-owned-coherent=1 ") - PE_builtin_boot_args;\n'
+        "    assert(gpu_off > 0);\n"
+        "    sheng_unhide_windowserver_in_builtin_args(single_args);\n"
+        '    assert(strstr(single_args, " gpu-owned-coherent=1 ") - single_args == gpu_off);\n'
+        '    const char *sarg = strstr(single_args, " vmm-hide=");\n'
+        "    assert(sarg != NULL);\n"
+        '    sarg += strlen(" vmm-hide=");\n'
+        '    size_t slen = strcspn(sarg, " ");\n'
+        "    char skept[256];\n"
+        "    assert(slen > 0 && slen < len && slen < sizeof(skept));\n"
+        "    memcpy(skept, sarg, slen);\n"
+        "    skept[slen] = '\\0';\n"
+        '    assert(strstr(skept, "WindowServer") == NULL);\n'
+        "    for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); ++i) {\n"
+        '        if (!strcmp(required[i], "WindowServer")) {\n'
+        "#ifdef MATCHER\n"
+        "            assert(!native_vmm_present_hidden_in_list(skept, required[i]));\n"
+        "#endif\n"
+        "            continue;\n"
+        "        }\n"
+        "        const char *hit = strstr(skept, required[i]);\n"
+        "        size_t n = strlen(required[i]);\n"
+        "        while (hit && !((hit == skept || hit[-1] == ',') && (hit[n] == ',' || hit[n] == '\\0'))) hit = strstr(hit + 1, required[i]);\n"
+        "        assert(hit != NULL);\n"
+        "#ifdef MATCHER\n"
+        "        assert(native_vmm_present_hidden_in_list(skept, required[i]));\n"
+        "#endif\n"
+        "    }\n"
+        "    /* Idempotent second call leaves the buffer unchanged. */\n"
+        "    char single_again[sizeof(PE_builtin_boot_args)];\n"
+        "    memcpy(single_again, single_args, sizeof(single_again));\n"
+        "    sheng_unhide_windowserver_in_builtin_args(single_again);\n"
+        "    assert(!memcmp(single_again, single_args, sizeof(single_args)));\n"
+        "#else\n",
+        "check-vmm-hide-policy-host.py verify single-layer WindowServer unhide with kernel matcher",
+    )
+
+    # A2: package/display/ShengDpu9Layers.inc + package/tests/sheng_dpu9_layers_host.cpp
+    layers_inc = device / "package/display/ShengDpu9Layers.inc"
+    replace_once(
+        layers_inc,
+        "    void publishSingleLayerFallback() {\n"
+        "        publishOneLayer();\n"
+        '        removeProperty("IOMFBDisableFlip");\n'
+        "        publishLayerFormats(false,false);\n"
+        "    }\n",
+        "    void publishSingleLayerFallback() {\n"
+        "        publishOneLayer();\n"
+        "        publishLayerFormats(false,false);\n"
+        "    }\n",
+        "ShengDpu9Layers.inc preserve IOMFBDisableFlip in publishSingleLayerFallback",
+    )
+    layers_test = device / "package/tests/sheng_dpu9_layers_host.cpp"
+    replace_once(
+        layers_test,
+        "    void checkFallback() const {\n"
+        '        assert(count()==1 && dictionaries.at("IOMFBNumLayers").values.at("FullFrameRequired")==1);\n'
+        '        for (const auto key : {"CursorPlane","IOMFBSupportsGPLite","IOMFBDisableFlip",\n'
+        '                               "IOMFBYUVSupportKey","IOMFBCompressionSupport"})\n'
+        "            assert(!flags.count(key));\n"
+        '        assert(!dictionaries.at("IOMFBScalingLimits").values.count("YUVLayer_MaxScale"));\n'
+        '        assert(!dictionaries.at("IOMFBMaxSrcPixels").values.count("IOMFBCompressionSupport"));\n'
+        "    }\n"
+        "};\n"
+        "int main() {\n"
+        "    using namespace native_dpu;\n"
+        "    NativeDpuBackendOps ops{};\n"
+        "    ops.abiVersion=kBackendAbiVersionV2;\n"
+        "    ops.structSize=sizeof(ops);\n"
+        "    ops.capabilities=kCapDefaultMultiLayer|kCapMultiLayer|kCapDedicatedCursor|\n"
+        "        kCapYuvNv12P010|kCapVideoCpuStore|kCapUbwcDirect;\n"
+        "    ops.defaultMaxLayers=4;\n"
+        "    Registry d{};\n"
+        '    d.dictionaries["IOMFBScalingLimits"].values["RGBLayer_MaxScale"]=1;\n',
+        "    void checkFallback() const {\n"
+        '        assert(count()==1 && dictionaries.at("IOMFBNumLayers").values.at("FullFrameRequired")==1);\n'
+        '        assert(flags.at("IOMFBDisableFlip"));\n'
+        '        for (const auto key : {"CursorPlane","IOMFBSupportsGPLite",\n'
+        '                               "IOMFBYUVSupportKey","IOMFBCompressionSupport"})\n'
+        "            assert(!flags.count(key));\n"
+        '        assert(!dictionaries.at("IOMFBScalingLimits").values.count("YUVLayer_MaxScale"));\n'
+        '        assert(!dictionaries.at("IOMFBMaxSrcPixels").values.count("IOMFBCompressionSupport"));\n'
+        "    }\n"
+        "};\n"
+        "int main() {\n"
+        "    using namespace native_dpu;\n"
+        "    NativeDpuBackendOps ops{};\n"
+        "    ops.abiVersion=kBackendAbiVersionV2;\n"
+        "    ops.structSize=sizeof(ops);\n"
+        "    ops.capabilities=kCapDefaultMultiLayer|kCapMultiLayer|kCapDedicatedCursor|\n"
+        "        kCapYuvNv12P010|kCapVideoCpuStore|kCapUbwcDirect;\n"
+        "    ops.defaultMaxLayers=4;\n"
+        "    Registry d{};\n"
+        '    d.flags["IOMFBDisableFlip"]=1;\n'
+        '    d.dictionaries["IOMFBScalingLimits"].values["RGBLayer_MaxScale"]=1;\n',
+        "sheng_dpu9_layers_host.cpp assert IOMFBDisableFlip preserved in single-layer fallback",
+    )
+
+    # A3: package/display/GopFramebuffer.patch + scripts/sheng_dpu9_frontend.py
+    gop_patch = device / "package/display/GopFramebuffer.patch"
+    replace_once(
+        gop_patch,
+        "             if(keyCount==0u){*outE1={};fenceFor=nullptr;return true;}\n"
+        "             uint32_t bStatus=0;\n"
+        "@@ -2422,7 +2422,15 @@\n",
+        "             if(keyCount==0u){*outE1={};fenceFor=nullptr;return true;}\n"
+        "             uint32_t bStatus=0;\n"
+        "@@ -2343,7 +2343,7 @@\n"
+        "         memcpy(dstRect,reinterpret_cast<const unsigned char *>(next)+kRequestRect1,sizeof(dstRect));\n"
+        "         if(!native_legacy_is_full_rect(srcRect,width,height) ||\n"
+        "            !native_legacy_is_full_rect(dstRect,width,height))return;\n"
+        "-        const uint64_t sourceStride=native_legacy_surface_stride(surface);\n"
+        "+        const uint64_t sourceStride=nativeSurfaceStride(surface);\n"
+        "         const uint64_t allocation=native_legacy_surface_allocation(surface);\n"
+        "         const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n"
+        '         if(!memory || !memory->metaCast("IOMemoryDescriptor") ||\n'
+        "@@ -2422,7 +2422,15 @@\n",
+        "GopFramebuffer.patch single-layer tryStageNext use nativeSurfaceStride",
+    )
+    replace_once(
+        gop_patch,
+        "                 // Backend present() published armed keys; release preparing reservations now.\n"
+        "                 mlReleaseReservations();\n"
+        "                 {\n"
+        "@@ -5468,7 +5429,8 @@\n",
+        "                 // Backend present() published armed keys; release preparing reservations now.\n"
+        "                 mlReleaseReservations();\n"
+        "                 {\n"
+        "@@ -4939,7 +4900,7 @@\n"
+        "         const bool half=nativeHalf(format,planes);\n"
+        "         const uint32_t bpp=half?8u:4u;\n"
+        "         uint64_t length=(uint64_t)width*height*4;\n"
+        "-        uint64_t sourceStride=native_legacy_surface_stride(surface);\n"
+        "+        uint64_t sourceStride=nativeSurfaceStride(surface);\n"
+        "         uint64_t allocation=native_legacy_surface_allocation(surface);\n"
+        '         if(!memory || !memory->metaCast("IOMemoryDescriptor") ||\n'
+        "            !nativeScanoutFormat(format,planes) ||\n"
+        "@@ -5468,7 +5429,8 @@\n",
+        "GopFramebuffer.patch single-layer kickOnce use nativeSurfaceStride",
+    )
+    replace_once(
+        gop_patch,
+        "+        observed.record(accepted,reason,plan.activeMask);\n"
+        "         native_legacy_swap_validation_observed(accepted,reason,request,firstSurface);\n"
+        "         return accepted;\n"
+        "     }\n",
+        "+        observed.record(accepted,reason,plan.activeMask);\n"
+        "         native_legacy_swap_validation_observed(accepted,reason,request,firstSurface);\n"
+        "         return accepted;\n"
+        "     }\n"
+        "@@ -5811,13 +5782,13 @@\n"
+        "                        nativeScanoutFormat(format,planes) &&\n"
+        '                        memory && memory->metaCast("IOMemoryDescriptor") &&\n'
+        "                        native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,\n"
+        "-                           native_legacy_surface_stride(surface),\n"
+        "+                           nativeSurfaceStride(surface),\n"
+        "                            native_legacy_surface_allocation(surface),memory->getLength())) {\n"
+        "                         reason=0;accepted=true;\n"
+        "                         countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);\n"
+        "                     } else {\n"
+        "                         if(!nativeScanoutFormat(format,planes)) {countFormat(3);native_legacy_formats[4]=format;}\n"
+        "-                        native_legacy_surface_rejected(surfW,surfH,format,planes,native_legacy_surface_stride(surface),\n"
+        "+                        native_legacy_surface_rejected(surfW,surfH,format,planes,nativeSurfaceStride(surface),\n"
+        "                             native_legacy_surface_allocation(surface),memory?memory->getLength():0);\n"
+        "                     }\n"
+        "                 }\n",
+        "GopFramebuffer.patch single-layer validateSwap use nativeSurfaceStride",
+    )
+    frontend_py = device / "scripts/sheng_dpu9_frontend.py"
+    replace_once(
+        frontend_py,
+        "    'NativeLegacyDisplay.cpp': '91fab05e727b7827c323fde0606534593946916fcde016d83fd6be73a4883554',\n",
+        "    'NativeLegacyDisplay.cpp': '1226ab556c9fae9fba84f0c6774158b91141c7a5fcc9dccac0497a5fde092717',\n",
+        "sheng_dpu9_frontend.py update NativeLegacyDisplay.cpp output SHA-256",
     )
 
 

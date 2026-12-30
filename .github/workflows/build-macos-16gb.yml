@@ -85,6 +85,10 @@ jobs:
           python3 device/scripts/check-devauth-host.py
           python3 device/scripts/check-sensors-fastrpc-host.py
           python3 device/scripts/check-touch-wake-host.py
+          python3 device/scripts/check-vmm-hide-policy-host.py
+          python3 device/scripts/check-boot-watchdog-policy.py
+          python3 device/scripts/check-fairplay-diag-export-host.py
+          rm -rf device/build
 
       - name: Select Xcode
         run: |
