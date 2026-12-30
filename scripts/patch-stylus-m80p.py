@@ -60,7 +60,10 @@ def patch_novatek(device: Path) -> None:
     replace_once(
         nvt_h,
         "int nvt_start_scanning(struct nvt_chip *c, struct nvt_fw_info *info);\n",
+        "// Enable/disable active stylus scanning: model != 0 sends custom cmd 0x04=0x01 then {0x7b, model};\n"
+        "// model == 0 sends {0x7b, 0x00} then restores finger-only THP mode (0x04=0x00).\n"
         "int nvt_set_pen_mode(struct nvt_chip *c, uint8_t model);\n"
+        "// lock_finger_mode != 0 matches nvt_start_scanning(); 0 omits finger-lock 0x04=0x00 and standard doze 0x01=0x02.\n"
         "int nvt_start_scanning_ex(struct nvt_chip *c, struct nvt_fw_info *info, int lock_finger_mode);\n"
         "int nvt_start_scanning(struct nvt_chip *c, struct nvt_fw_info *info);\n",
         "NvtProtocol.h declare nvt_set_pen_mode & nvt_start_scanning_ex",
@@ -87,8 +90,13 @@ def patch_novatek(device: Path) -> None:
         "}\n",
         "int nvt_set_pen_mode(struct nvt_chip *c, uint8_t model) {\n"
         "    if (!c || !c->map) return NVT_ERR_PARAM;\n"
+        "    if (model) {\n"
+        "        int r = nvt_set_custom_cmd(c, 0x04, 0x01);       // enable THP active stylus scan before model select\n"
+        "        if (r) return r;\n"
+        "    }\n"
         "    const uint8_t cmd[2] = { 0x7bU, model };\n"
         "    const uint32_t addr = c->map->event_buf + NVT_EVENT_HOST_CMD;\n"
+        "    int acked = 0;\n"
         "    for (int tries = 0; tries < 3; ++tries) {\n"
         "        int r = nvt_write(c, addr, cmd, sizeof(cmd));\n"
         "        if (r) return r;\n"
@@ -96,9 +104,14 @@ def patch_novatek(device: Path) -> None:
         "        uint8_t st = 0xffU;\n"
         "        r = nvt_read(c, addr, &st, 1);\n"
         "        if (r) return r;\n"
-        "        if (!st) return 0;\n"
+        "        if (!st) {\n"
+        "            acked = 1;\n"
+        "            break;\n"
+        "        }\n"
         "    }\n"
-        "    return NVT_ERR_TIMEOUT;\n"
+        "    if (!acked) return NVT_ERR_TIMEOUT;\n"
+        "    if (!model) return nvt_set_custom_cmd(c, 0x04, 0x00); // restore finger-only THP matrix scan mode\n"
+        "    return 0;\n"
         "}\n"
         "int nvt_start_scanning_ex(struct nvt_chip *c, struct nvt_fw_info *info, int lock_finger_mode) {\n"
         "    int r=nvt_get_fw_info(c,info);                 // a bad info block is reported but does not stop the sequence\n"
@@ -107,7 +120,7 @@ def patch_novatek(device: Path) -> None:
         "    if (lock_finger_mode && (r=nvt_set_custom_cmd(c,0x04,0x00))) return r;   // keep controller in finger THP matrix scan mode\n"
         "    if ((r=nvt_set_custom_cmd(c,0x19,0x00))) return r;   // idle baseline update\n"
         "    if ((r=nvt_set_doze_delay(c,120))) return r;\n"
-        "    if ((r=nvt_set_custom_cmd(c,0x01,0x02))) return r;   // doze mode\n"
+        "    if (lock_finger_mode && (r=nvt_set_custom_cmd(c,0x01,0x02))) return r;   // doze mode (omit for active stylus scan)\n"
         "    return info_err;\n"
         "}\n"
         "int nvt_start_scanning(struct nvt_chip *c, struct nvt_fw_info *info) {\n"
@@ -115,6 +128,66 @@ def patch_novatek(device: Path) -> None:
         "}\n",
         "NvtProtocol.c implement nvt_set_pen_mode & nvt_start_scanning_ex",
     )
+
+    nvt_test = device / "drivers/ShengNovatekTouch/Test/nvt-protocol.c"
+    if nvt_test.is_file():
+        replace_once(
+            nvt_test,
+            "static unsigned delays,cmd_busy_polls,seq_log_n;static uint32_t seq_log[8];\n",
+            "static unsigned delays,cmd_busy_polls,pen_cmd_busy_polls,seq_log_n;static uint32_t seq_log[16],seq_val[16];\n",
+            "Test/nvt-protocol.c extend seq_log/seq_val and pen_cmd_busy_polls",
+        )
+        replace_once(
+            nvt_test,
+            "    if(addr==0x11C400+0x50 && n==5 && d[0]==0xbf){mem[addr]=cmd_busy_polls?0xbf:0;if(!cmd_busy_polls&&seq_log_n<8)seq_log[seq_log_n++]=d[1];}\n"
+            "    if(addr==0x113718&&seq_log_n<8)seq_log[seq_log_n++]=addr;\n",
+            "    if(addr==0x11C400+0x50 && n==5 && d[0]==0xbf){mem[addr]=cmd_busy_polls?0xbf:0;if(!cmd_busy_polls&&seq_log_n<16){seq_log[seq_log_n]=d[1];seq_val[seq_log_n++]=(uint32_t)d[3]|((uint32_t)d[4]<<8);}}\n"
+            "    if(addr==0x11C400+0x50 && n==2 && d[0]==0x7b){mem[addr]=pen_cmd_busy_polls?0x7b:0;if(!pen_cmd_busy_polls&&seq_log_n<16){seq_log[seq_log_n]=0x7b;seq_val[seq_log_n++]=d[1];}}\n"
+            "    if(addr==0x113718&&seq_log_n<16){seq_log[seq_log_n]=addr;seq_val[seq_log_n++]=(uint32_t)d[0]|((uint32_t)(n>1?d[1]:0)<<8);}\n",
+            "Test/nvt-protocol.c log custom cmd values & 0x7b pen mode",
+        )
+        replace_once(
+            nvt_test,
+            "        if(a==0x11C400+0x50 && v==0xbf){if(cmd_busy_polls){--cmd_busy_polls;}else{mem[a]=0;v=0;}}\n",
+            "        if(a==0x11C400+0x50 && v==0xbf){if(cmd_busy_polls){--cmd_busy_polls;}else{mem[a]=0;v=0;}}\n"
+            "        if(a==0x11C400+0x50 && v==0x7b){if(pen_cmd_busy_polls){--pen_cmd_busy_polls;}else{mem[a]=0;v=0;}}\n",
+            "Test/nvt-protocol.c poll 0x7b pen mode ack",
+        )
+        replace_once(
+            nvt_test,
+            "        unsigned d0=delays;cmd_busy_polls=0;seq_log_n=0;assert(!nvt_start_scanning(&chip,&info));\n"
+            "        assert(seq_log_n==4&&seq_log[0]==0x04&&seq_log[1]==0x19&&seq_log[2]==0x113718&&seq_log[3]==0x01&&delays>d0);\n",
+            "        unsigned d0=delays;cmd_busy_polls=0;pen_cmd_busy_polls=0;seq_log_n=0;assert(!nvt_start_scanning(&chip,&info));\n"
+            "        assert(seq_log_n==4&&seq_log[0]==0x04&&seq_val[0]==0x00&&seq_log[1]==0x19&&seq_val[1]==0x00&&seq_log[2]==0x113718&&seq_val[2]==120&&seq_log[3]==0x01&&seq_val[3]==0x02&&delays>d0);\n"
+            "        cmd_busy_polls=0;pen_cmd_busy_polls=0;seq_log_n=0;assert(!nvt_start_scanning_ex(&chip,&info,1));\n"
+            "        assert(seq_log_n==4&&seq_log[0]==0x04&&seq_val[0]==0x00&&seq_log[1]==0x19&&seq_val[1]==0x00&&seq_log[2]==0x113718&&seq_val[2]==120&&seq_log[3]==0x01&&seq_val[3]==0x02);\n"
+            "        // Opt-in stylus scan start omits BOTH cmd 0x04 finger lock and standard doze 0x01=0x02 while preserving 0x19 and doze delay.\n"
+            "        assert(NVT_DATA_TYPE_STYLUS==NVT_DATA_TYPE_AUX);\n"
+            "        cmd_busy_polls=0;pen_cmd_busy_polls=0;seq_log_n=0;assert(!nvt_start_scanning_ex(&chip,&info,0));\n"
+            "        assert(seq_log_n==2&&seq_log[0]==0x19&&seq_val[0]==0x00&&seq_log[1]==0x113718&&seq_val[1]==120);\n"
+            "        // Active stylus pen-mode command: model != 0 emits 0x04=0x01 BEFORE {0x7b, model}; model == 0 emits {0x7b, 0x00} then restores 0x04=0x00.\n"
+            "        assert(nvt_set_pen_mode(NULL,1)==NVT_ERR_PARAM);\n"
+            "        {struct nvt_chip unmapped=chip;unmapped.map=NULL;assert(nvt_set_pen_mode(&unmapped,1)==NVT_ERR_PARAM);}\n"
+            "        cmd_busy_polls=0;pen_cmd_busy_polls=0;seq_log_n=0;assert(!nvt_set_pen_mode(&chip,1));\n"
+            "        assert(seq_log_n==2&&seq_log[0]==0x04&&seq_val[0]==0x01&&seq_log[1]==0x7b&&seq_val[1]==1&&mem[ev+0x51]==1);\n"
+            "        // Disable pen mode (model == 0): {0x7b, 0x00} followed by 0x04=0x00 finger-only lock.\n"
+            "        cmd_busy_polls=0;pen_cmd_busy_polls=0;seq_log_n=0;assert(!nvt_set_pen_mode(&chip,0));\n"
+            "        assert(seq_log_n==2&&seq_log[0]==0x7b&&seq_val[0]==0&&seq_log[1]==0x04&&seq_val[1]==0x00);\n"
+            "        // Retry/ACK on {0x7b, model} after 0x04=0x01 succeeds.\n"
+            "        cmd_busy_polls=0;pen_cmd_busy_polls=1;seq_log_n=0;assert(!nvt_set_pen_mode(&chip,2));\n"
+            "        assert(seq_log_n==2&&seq_log[0]==0x04&&seq_val[0]==0x01&&seq_log[1]==0x7b&&seq_val[1]==2&&mem[ev+0x51]==2);\n"
+            "        // Timeout on {0x7b, model} after 0x04=0x01 succeeds.\n"
+            "        cmd_busy_polls=0;pen_cmd_busy_polls=9;seq_log_n=0;assert(nvt_set_pen_mode(&chip,1)==NVT_ERR_TIMEOUT);\n"
+            "        assert(seq_log_n==1&&seq_log[0]==0x04&&seq_val[0]==0x01);\n"
+            "        // Timeout on 0x04=0x01 fails immediately without sending {0x7b, model}.\n"
+            "        cmd_busy_polls=9;pen_cmd_busy_polls=0;seq_log_n=0;assert(nvt_set_pen_mode(&chip,1)==NVT_ERR_TIMEOUT);\n"
+            "        assert(seq_log_n==0);\n"
+            "        // Bus error during 0x04=0x01 propagates NVT_ERR_BUS without sending {0x7b, model}.\n"
+            "        cmd_busy_polls=0;pen_cmd_busy_polls=0;seq_log_n=0;bus_fault_at=(int)bus_calls+1;\n"
+            "        assert(nvt_set_pen_mode(&chip,1)==NVT_ERR_BUS&&seq_log_n==0);\n"
+            "        bus_fault_at=-1;cmd_busy_polls=0;pen_cmd_busy_polls=0;\n",
+            "Test/nvt-protocol.c add nvt_start_scanning_ex & nvt_set_pen_mode tests",
+        )
 
 
 def patch_sheng_hid_input(device: Path) -> None:
@@ -946,11 +1019,12 @@ def patch_touch_probe(device: Path) -> None:
         "volatile uint32_t sheng_pen_pre_anchor_str = 850u;\n"
         "volatile uint32_t sheng_pen_filt_min_mhz = 2500u;\n"
         "volatile uint32_t sheng_pen_filt_beta = 150u;\n"
+        "volatile uint32_t sheng_pen_decode_min = static_cast<uint32_t>(shengPen::defaultDecodeMin);\n"
         "}\n"
         "namespace {\n"
         "struct PenDiagState {\n"
         "    volatile uint32_t mode, initMode, model, frames1d, decoded, inRange, contact, palmDrop;\n"
-        "    volatile int32_t cmdRc, tipX, tipY, tiltX, tiltY, tipStr, tipStrPeak;\n"
+        "    volatile int32_t cmdRc, tipX, tipY, tiltX, tiltY, tipStr, tipStrPeak, rawShort, rawLong;\n"
         "} gPenDiag;\n"
         "static inline uint64_t penTicksToNs(uint64_t ticks) {\n"
         "    uint64_t ns = 0;\n"
@@ -969,7 +1043,7 @@ def patch_touch_probe(device: Path) -> None:
         "    int n = snprintf(buf, cap,\n"
         "        \"mode=%u init=%u m=%u cmd=%d svc=%u ev=%u f1d=%u dec=%u rng=%u tip=%u xy=%d,%d tilt=%d,%d palm=%u \"\n"
         "        \"ble=%u/%u r5=%u len=%u raw=%u r2=%u r2len=%u key=0x%x p=%u pmax=%u dt=%ums \"\n"
-        "        \"str=%d/%d r5hex=%02x%02x%02x%02x%02x%02x%02x%02x\",\n"
+        "        \"str=%d/%d r5hex=%02x%02x%02x%02x%02x%02x%02x%02x rstr=%d/%d dmin=%u\",\n"
         "        mode,\n"
         "        __atomic_load_n(&gPenDiag.initMode, __ATOMIC_RELAXED),\n"
         "        __atomic_load_n(&gPenDiag.model, __ATOMIC_RELAXED),\n"
@@ -989,7 +1063,10 @@ def patch_touch_probe(device: Path) -> None:
         "        __atomic_load_n(&gPenDiag.tipStr, __ATOMIC_RELAXED),\n"
         "        __atomic_load_n(&gPenDiag.tipStrPeak, __ATOMIC_RELAXED),\n"
         "        ble.r5Sample[0], ble.r5Sample[1], ble.r5Sample[2], ble.r5Sample[3],\n"
-        "        ble.r5Sample[4], ble.r5Sample[5], ble.r5Sample[6], ble.r5Sample[7]);\n"
+        "        ble.r5Sample[4], ble.r5Sample[5], ble.r5Sample[6], ble.r5Sample[7],\n"
+        "        __atomic_load_n(&gPenDiag.rawShort, __ATOMIC_RELAXED),\n"
+        "        __atomic_load_n(&gPenDiag.rawLong, __ATOMIC_RELAXED),\n"
+        "        __atomic_load_n(&sheng_pen_decode_min, __ATOMIC_RELAXED));\n"
         "    if (n <= 0) { buf[0] = '\\0'; return 0; }\n"
         "    return (size_t)n < cap ? (size_t)n : cap - 1u;\n"
         "}\n"
@@ -1008,8 +1085,12 @@ def patch_touch_probe(device: Path) -> None:
         "        s->vals[21] = info.y_num;\n"
         "        if (r && r != NVT_ERR_FW) {fail(10, r); rows(*s); break;}\n",
         "        mark(*s, 10);\n"
+        "        // touch-pen-init: 0 (default) = M80p active stylus init (0x04=0x01 + {0x7b, model}, skip 0x0f=1 Game Mode);\n"
+        "        // 1 = optional A/B toggle that also enables Game Mode (0x0f=1) while awake (never locks 0x04=0x00).\n"
         "        unsigned penMode = 0, penInit = 0, penModel = 1;\n"
+        "        int penInitRc = 0;\n"
         "        (void)penModel;\n"
+        "        (void)penInitRc;\n"
         "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
         "        PE_parse_boot_argn(\"touch-pen\", &penMode, sizeof penMode);\n"
         "        if (penMode > 6u) penMode = 0u;\n"
@@ -1022,7 +1103,7 @@ def patch_touch_probe(device: Path) -> None:
         "        __atomic_store_n(&gPenDiag.model, penModel, __ATOMIC_RELEASE);\n"
         "#endif\n"
         "        struct nvt_fw_info info;\n"
-        "        r = nvt_start_scanning_ex(&s->chip, &info, (penMode == 0u || penInit == 1u) ? 1 : 0);\n"
+        "        r = nvt_start_scanning_ex(&s->chip, &info, penMode == 0u ? 1 : 0);\n"
         "        s->vals[18] = info.fw_ver;\n"
         "        s->vals[19] = info.pid;\n"
         "        s->vals[20] = info.x_num;\n"
@@ -1030,9 +1111,9 @@ def patch_touch_probe(device: Path) -> None:
         "        if (r && r != NVT_ERR_FW) {fail(10, r); rows(*s); break;}\n"
         "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
         "        if (penMode != 0u) {\n"
-        "            const int prc = nvt_set_pen_mode(&s->chip, static_cast<uint8_t>(penModel));\n"
-        "            __atomic_store_n(&gPenDiag.cmdRc, prc, __ATOMIC_RELEASE);\n"
-        "            IOLog(\"[sheng-pen] init mode=%u init=%u model=%u rc=%d\\n\", penMode, penInit, penModel, prc);\n"
+        "            penInitRc = nvt_set_pen_mode(&s->chip, static_cast<uint8_t>(penModel));\n"
+        "            __atomic_store_n(&gPenDiag.cmdRc, penInitRc, __ATOMIC_RELEASE);\n"
+        "            IOLog(\"[sheng-pen] init mode=%u init=%u model=%u rc=%d\\n\", penMode, penInit, penModel, penInitRc);\n"
         "        }\n"
         "#endif\n",
         "TouchProbe.cpp parse touch-pen boot-args & initial nvt_set_pen_mode",
@@ -1149,6 +1230,22 @@ def patch_touch_probe(device: Path) -> None:
         "        bool fingerModeConfirmed = (penMode != 0u);\n"
         "        unsigned busErrors = 0, badHeaders = 0, auxFrameRun = 0;\n"
         "        uint64_t lastAuxResetTicks = 0;\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "        constexpr unsigned kMaxPenReapplyRetries = 4u;\n"
+        "        uint64_t penReapplyBackoffTicks = 0;\n"
+        "        nanoseconds_to_absolutetime(500000000ull, &penReapplyBackoffTicks);\n"
+        "        bool penModeNeedsReapply = (penMode != 0u && penInitRc != 0);\n"
+        "        bool penModeSyncedThisWake = false;\n"
+        "        unsigned penReapplyFails = (penMode != 0u && penInitRc != 0) ? 1u : 0u;\n"
+        "        uint64_t lastPenReapplyTicks = (penMode != 0u && penInitRc != 0) ? mach_absolute_time() : 0;\n"
+        "        const auto armPenReapply = [&]() {\n"
+        "            if (penMode != 0u) {\n"
+        "                penModeNeedsReapply = true;\n"
+        "                penReapplyFails = 0u;\n"
+        "                penModeSyncedThisWake = false;\n"
+        "            }\n"
+        "        };\n"
+        "#endif\n"
         "        const auto syncModes = [&]() {\n"
         "            const bool resting = touchResting();\n"
         "            if (penMode == 0u && !fingerModeConfirmed) {\n"
@@ -1157,13 +1254,38 @@ def patch_touch_probe(device: Path) -> None:
         "                if (rc) return rc;\n"
         "                fingerModeConfirmed = true;\n"
         "            }\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "            if (penMode != 0u && !resting && penModeNeedsReapply) {\n"
+        "                const uint64_t nowTicks = mach_absolute_time();\n"
+        "                const bool throttled = penReapplyFails > 0u &&\n"
+        "                    nowTicks >= lastPenReapplyTicks &&\n"
+        "                    (nowTicks - lastPenReapplyTicks) < penReapplyBackoffTicks;\n"
+        "                if (!throttled) {\n"
+        "                    lastPenReapplyTicks = nowTicks;\n"
+        "                    const int prc = nvt_set_pen_mode(&s->chip, static_cast<uint8_t>(penModel));\n"
+        "                    __atomic_store_n(&gPenDiag.cmdRc, prc, __ATOMIC_RELEASE);\n"
+        "                    IOLog(\"[sheng-pen] wake reapply mode=%u init=%u model=%u rc=%d\\n\", penMode, penInit, penModel, prc);\n"
+        "                    appliedCharger = appliedResponse = -1;\n"
+        "                    if (!prc) {\n"
+        "                        penModeNeedsReapply = false;\n"
+        "                        penReapplyFails = 0u;\n"
+        "                    } else if (++penReapplyFails >= kMaxPenReapplyRetries) {\n"
+        "                        penModeNeedsReapply = false;\n"
+        "                    }\n"
+        "                }\n"
+        "            }\n"
+        "#endif\n"
         "            const int online = __atomic_load_n(&gTouchCharger, __ATOMIC_ACQUIRE);\n"
         "            if (!resting && online >= 0 && online != appliedCharger &&\n"
         "                !nvt_set_charger_mode(&s->chip, online)) appliedCharger = online;\n"
         "            const int active = highResponse && !resting;\n"
         "            if (active == appliedResponse) return 0;\n"
         "            int rc = nvt_set_custom_cmd(&s->chip, 0x01, active ? 1 : 2);\n"
-        "            if (!rc) rc = nvt_set_custom_cmd(&s->chip, 0x0f, active ? 1 : 0);\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "            if (!rc && !active) armPenReapply();\n"
+        "#endif\n"
+        "            if (!rc && (penMode == 0u || penInit == 1u || !active))\n"
+        "                rc = nvt_set_custom_cmd(&s->chip, 0x0f, active ? 1 : 0);\n"
         "            if (!rc) appliedResponse = active;\n"
         "            return rc;\n"
         "        };\n"
@@ -1183,13 +1305,22 @@ def patch_touch_probe(device: Path) -> None:
         "            int rc = reload ? nvt_download_firmware(&s->chip, &fw) : 0;\n"
         "            if (!rc) {\n"
         "                if (reload) native_touch_wake_diag[3] = native_touch_wake_diag[3] + 1;\n"
-        "                rc = nvt_start_scanning_ex(&s->chip, &info, (penMode == 0u || penInit == 1u) ? 1 : 0);\n"
+        "                rc = nvt_start_scanning_ex(&s->chip, &info, penMode == 0u ? 1 : 0);\n"
         "                if (rc == NVT_ERR_FW) rc = 0;\n"
         "            }\n"
         "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "            penModeNeedsReapply = false;\n"
+        "            penReapplyFails = 0u;\n"
+        "            penModeSyncedThisWake = false;\n"
         "            if (!rc && penMode != 0u) {\n"
         "                const int prc = nvt_set_pen_mode(&s->chip, static_cast<uint8_t>(penModel));\n"
         "                __atomic_store_n(&gPenDiag.cmdRc, prc, __ATOMIC_RELEASE);\n"
+        "                penModeSyncedThisWake = lidFeed.lifted && !touchResting();\n"
+        "                if (prc) {\n"
+        "                    penModeNeedsReapply = true;\n"
+        "                    penReapplyFails = 1u;\n"
+        "                    lastPenReapplyTicks = mach_absolute_time();\n"
+        "                }\n"
         "                IOLog(\"[sheng-pen] wake recovery mode=%u model=%u rc=%d\\n\", penMode, penModel, prc);\n"
         "            }\n"
         "#endif\n"
@@ -1262,25 +1393,71 @@ def patch_touch_probe(device: Path) -> None:
 
     replace_once(
         tp,
+        "                native_touch_wake_diag[1] = native_touch_wake_diag[1] + 1;\n"
+        "                appliedResponse = appliedCharger = -1;\n"
+        "            }\n"
         "            const auto lidAction = touch_lid_feed_step(&lidFeed, touchResting());\n"
         "            if (lidAction == TouchLidLift) {\n"
         "                publish(0, kNoContacts);\n"
         "                hadContacts = false;\n"
         "                native_touch_contacts = 0;\n"
-        "            }",
+        "            } else if (lidAction == TouchLidRebuild) {\n"
+        "                nvt_touch_rebuild(s->core, NVT_REBUILD_LID);\n"
+        "                native_touch_filter[1] = native_touch_filter[1] + 1;\n"
+        "                lastCounter = 0xffffffffu;\n"
+        "                touch_doze_contact(&doze, mach_absolute_time());\n"
+        "            }\n"
+        "            if ((work & (TouchPowerChanged | TouchDisplayWake | TouchLidChanged)) ||\n"
+        "                lidAction == TouchLidLift || lidAction == TouchLidRebuild) syncModes();\n",
+        "                native_touch_wake_diag[1] = native_touch_wake_diag[1] + 1;\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "                armPenReapply();\n"
+        "#endif\n"
+        "                appliedResponse = appliedCharger = -1;\n"
+        "            }\n"
         "            const auto lidAction = touch_lid_feed_step(&lidFeed, touchResting());\n"
         "            if (lidAction == TouchLidLift) {\n"
         "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
         "                if (penMode != 0u) {\n"
         "                    if (penStrokeState.inRange) releasePen(penTicksToNs(mach_absolute_time()));\n"
         "                    penStream = false;\n"
+        "                    penModeSyncedThisWake = false;\n"
         "                }\n"
         "#endif\n"
         "                publish(0, kNoContacts);\n"
         "                hadContacts = false;\n"
         "                native_touch_contacts = 0;\n"
-        "            }",
-        "TouchProbe.cpp release pen on lid/panel rest",
+        "            }\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "            else if (lidAction == TouchLidSkip) {\n"
+        "                penModeSyncedThisWake = false;\n"
+        "            }\n"
+        "#endif\n"
+        "            else if (lidAction == TouchLidRebuild) {\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "                if (penMode != 0u) {\n"
+        "                    if (penModeSyncedThisWake) penModeSyncedThisWake = false;\n"
+        "                    else armPenReapply();\n"
+        "                }\n"
+        "#endif\n"
+        "                nvt_touch_rebuild(s->core, NVT_REBUILD_LID);\n"
+        "                native_touch_filter[1] = native_touch_filter[1] + 1;\n"
+        "                lastCounter = 0xffffffffu;\n"
+        "                touch_doze_contact(&doze, mach_absolute_time());\n"
+        "            }\n"
+        "            if ((work & (TouchPowerChanged | TouchDisplayWake | TouchLidChanged)) ||\n"
+        "                lidAction == TouchLidLift || lidAction == TouchLidRebuild) syncModes();\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "            if (penMode != 0u && penModeNeedsReapply && !touchResting()) {\n"
+        "                const uint64_t nowTicks = mach_absolute_time();\n"
+        "                if (penReapplyFails == 0u || !lastPenReapplyTicks ||\n"
+        "                    (nowTicks >= lastPenReapplyTicks &&\n"
+        "                     (nowTicks - lastPenReapplyTicks) >= penReapplyBackoffTicks)) {\n"
+        "                    (void)syncModes();\n"
+        "                }\n"
+        "            }\n"
+        "#endif\n",
+        "TouchProbe.cpp release pen on lid/panel rest & re-apply pen mode on wake/lid-open",
     )
 
     replace_once(
@@ -1359,7 +1536,13 @@ def patch_touch_probe(device: Path) -> None:
         "                    shengPen::Point pt = {};\n"
         "                    const bool wasInRange = penStrokeState.inRange;\n"
         "                    const penStroke::Config cfg = loadPenStrokeConfig();\n"
-        "                    if (shengPen::decode(s->frame + NVT_THP_HEADER_LEN, NVT_THP_PAYLOAD_LEN, wasInRange, pt)) {\n"
+        "                    int rawShort = 0, rawLong = 0;\n"
+        "                    const int decodeMin = static_cast<int>(__atomic_load_n(&sheng_pen_decode_min, __ATOMIC_RELAXED));\n"
+        "                    const bool decoded = shengPen::decode(s->frame + NVT_THP_HEADER_LEN, NVT_THP_PAYLOAD_LEN,\n"
+        "                                                          wasInRange, pt, decodeMin, &rawShort, &rawLong);\n"
+        "                    __atomic_store_n(&gPenDiag.rawShort, rawShort, __ATOMIC_RELAXED);\n"
+        "                    __atomic_store_n(&gPenDiag.rawLong, rawLong, __ATOMIC_RELAXED);\n"
+        "                    if (decoded) {\n"
         "                        __atomic_add_fetch(&gPenDiag.decoded, 1u, __ATOMIC_RELAXED);\n"
         "                        __atomic_store_n(&gPenDiag.tipStr, pt.tipStrength, __ATOMIC_RELAXED);\n"
         "                        const auto out = penStrokeState.onFrame(sampleNs, pt.x, pt.y, pt.tiltX, pt.tiltY, bp, bns, bconn, pt.tipStrength, cfg);\n"
@@ -1419,6 +1602,47 @@ def patch_touch_probe(device: Path) -> None:
         "TouchProbe.cpp post-pen-lift palm cooldown & full-slot burst guard",
     )
 
+    replace_once(
+        tp,
+        "                } else if (action == TouchDozeAttempt) {\n"
+        "                    lastDozeAsk = now;\n"
+        "                    native_touch_doze[0] = native_touch_doze[0] + 1; native_touch_doze[2] = 0;\n"
+        "                    const bool success = nvt_set_custom_cmd(&s->chip, 0x01, 0x02) == 0;\n"
+        "                    touch_doze_result(&doze, now, success);\n"
+        "                    if (!success) native_touch_doze[1] = native_touch_doze[1] + 1;\n"
+        "                }\n"
+        "                // Closed-lid and panel-off frames are never processed, so rate-limit doze retries while the controller streams.\n"
+        "                if (lidFeed.lifted && now - lastDozeAsk >= dozeAfter) {\n"
+        "                    lastDozeAsk = now;\n"
+        "                    native_touch_doze[0] = native_touch_doze[0] + 1;\n"
+        "                    const bool success = nvt_set_custom_cmd(&s->chip, 0x01, 0x02) == 0;\n"
+        "                    touch_doze_result(&doze, now, success);\n"
+        "                    if (!success) native_touch_doze[1] = native_touch_doze[1] + 1;\n"
+        "                }\n",
+        "                } else if (action == TouchDozeAttempt) {\n"
+        "                    lastDozeAsk = now;\n"
+        "                    native_touch_doze[0] = native_touch_doze[0] + 1; native_touch_doze[2] = 0;\n"
+        "                    const bool success = nvt_set_custom_cmd(&s->chip, 0x01, 0x02) == 0;\n"
+        "                    touch_doze_result(&doze, now, success);\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "                    if (success) armPenReapply();\n"
+        "#endif\n"
+        "                    if (!success) native_touch_doze[1] = native_touch_doze[1] + 1;\n"
+        "                }\n"
+        "                // Closed-lid and panel-off frames are never processed, so rate-limit doze retries while the controller streams.\n"
+        "                if (lidFeed.lifted && now - lastDozeAsk >= dozeAfter) {\n"
+        "                    lastDozeAsk = now;\n"
+        "                    native_touch_doze[0] = native_touch_doze[0] + 1;\n"
+        "                    const bool success = nvt_set_custom_cmd(&s->chip, 0x01, 0x02) == 0;\n"
+        "                    touch_doze_result(&doze, now, success);\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "                    if (success) armPenReapply();\n"
+        "#endif\n"
+        "                    if (!success) native_touch_doze[1] = native_touch_doze[1] + 1;\n"
+        "                }\n",
+        "TouchProbe.cpp mark penModeNeedsReapply after rest doze retries",
+    )
+
 
 def patch_boot_diag(device: Path) -> None:
     """Export read-only [pen] row in kern.unixnu_disp_diag when touch-pen != 0."""
@@ -1442,7 +1666,8 @@ def patch_boot_diag(device: Path) -> None:
         "extern volatile uint32_t sheng_pen_hover_move __attribute__((weak_import));\n"
         "extern volatile uint32_t sheng_pen_pre_anchor_str __attribute__((weak_import));\n"
         "extern volatile uint32_t sheng_pen_filt_min_mhz __attribute__((weak_import));\n"
-        "extern volatile uint32_t sheng_pen_filt_beta __attribute__((weak_import));\n",
+        "extern volatile uint32_t sheng_pen_filt_beta __attribute__((weak_import));\n"
+        "extern volatile uint32_t sheng_pen_decode_min __attribute__((weak_import));\n",
         "BootDiagExport.c declare sheng_pen_diag_format & pen tuning globals",
     )
 
@@ -1455,7 +1680,7 @@ def patch_boot_diag(device: Path) -> None:
         "           &native_touch_error ? native_touch_error : 0, i0, i1, i2, w0, w1, w2, w3, w4, w5);\n"
         "  }\n"
         "  if (&sheng_pen_diag_format) {\n"
-        "    char prow[320];\n"
+        "    char prow[384];\n"
         "    prow[0] = '\\0';\n"
         "    if (sheng_pen_diag_format(prow, sizeof prow) && prow[0]) {\n"
         "      static const char f_pen[] BL_DC_STR = \"[pen] %s\\n\";\n"
@@ -1522,8 +1747,10 @@ def patch_boot_diag(device: Path) -> None:
         "                  \"Stylus One-Euro filter min cutoff in mHz (0=off, 0..50000)\");\n"
         "UNIXNU_PEN_SYSCTL(unixnu_pen_filt_beta, sheng_pen_filt_beta, 0u, 10000u,\n"
         "                  \"Stylus One-Euro filter velocity slope beta (0..10000)\");\n"
+        "UNIXNU_PEN_SYSCTL(unixnu_pen_decode_min, sheng_pen_decode_min, 60u, 1000u,\n"
+        "                  \"Stylus 0x1d capacitive decode floor (60..1000, default 260)\");\n"
         "#undef UNIXNU_PEN_SYSCTL\n",
-        "BootDiagExport.c register 14 runtime unixnu_pen_* tuning sysctls",
+        "BootDiagExport.c register 15 runtime unixnu_pen_* tuning sysctls",
     )
 
 

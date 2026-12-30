@@ -76,11 +76,11 @@ static void test_kernel_diag_parser() {
     assert(d.present == 1u && d.cmdRc == -110 && d.pMax == 4095u && d.mode == 5u);
     assert(d.bleSeen == 0u && d.bleAttached == 0u && d.bleDtMs == 0u);
 
-    // Phase 1.8 forward-compatibility: appended str= and r5hex= tokens must not break parsing
+    // Phase 1.8/1.9.3 forward-compatibility: appended str=, r5hex=, rstr= and dmin= tokens must not break parsing
     const char *p18 =
         "[pen] mode=4 init=0 m=1 cmd=0 svc=1 ev=999 f1d=1200 dec=990 rng=1 tip=1 "
         "xy=1000,2000 tilt=10,-5 palm=4 ble=1/1 r5=88 len=15 raw=1024 "
-        "r2=12 r2len=2 key=0x4b p=1024 pmax=8191 dt=16ms str=2 r5hex=0500040000\n";
+        "r2=12 r2len=2 key=0x4b p=1024 pmax=8191 dt=16ms str=2/391 r5hex=0500040000505f40 rstr=185/172 dmin=260\n";
     assert(sheng_pen_dock_parse_kernel_diag(p18, &d) == 1);
     assert(d.present == 1u && d.mode == 4u && d.r5Count == 88u && d.r2Count == 12u);
     assert(d.lastKey == 0x4bu && d.pMax == 8191u && d.bleDtMs == 16u);
