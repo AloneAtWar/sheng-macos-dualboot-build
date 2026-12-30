@@ -1393,7 +1393,11 @@ def patch_touch_probe(device: Path) -> None:
 
     replace_once(
         tp,
-        "                native_touch_wake_diag[1] = native_touch_wake_diag[1] + 1;\n"
+        "                } else {\n"
+        "                    native_touch_wake_diag[1] = native_touch_wake_diag[1] + 1;\n"
+        "                }\n"
+        "                // The interrupt is edge-triggered: a line that is already high gives no further edge, so read that frame now.\n"
+        "                if ((rd32(s->tlmmIrq.va, 4) & 1) != 0) queueTouchWork(TouchFrameReady);\n"
         "                appliedResponse = appliedCharger = -1;\n"
         "            }\n"
         "            const auto lidAction = touch_lid_feed_step(&lidFeed, touchResting());\n"
@@ -1409,10 +1413,14 @@ def patch_touch_probe(device: Path) -> None:
         "            }\n"
         "            if ((work & (TouchPowerChanged | TouchDisplayWake | TouchLidChanged)) ||\n"
         "                lidAction == TouchLidLift || lidAction == TouchLidRebuild) syncModes();\n",
-        "                native_touch_wake_diag[1] = native_touch_wake_diag[1] + 1;\n"
+        "                } else {\n"
+        "                    native_touch_wake_diag[1] = native_touch_wake_diag[1] + 1;\n"
         "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
-        "                armPenReapply();\n"
+        "                    armPenReapply();\n"
         "#endif\n"
+        "                }\n"
+        "                // The interrupt is edge-triggered: a line that is already high gives no further edge, so read that frame now.\n"
+        "                if ((rd32(s->tlmmIrq.va, 4) & 1) != 0) queueTouchWork(TouchFrameReady);\n"
         "                appliedResponse = appliedCharger = -1;\n"
         "            }\n"
         "            const auto lidAction = touch_lid_feed_step(&lidFeed, touchResting());\n"
@@ -1673,11 +1681,21 @@ def patch_boot_diag(device: Path) -> None:
 
     replace_once(
         bde,
-        "    DD_PUT(f_touch, native_touch_stage_done, &native_touch_frames ? native_touch_frames : 0u,\n"
-        "           &native_touch_error ? native_touch_error : 0, i0, i1, i2, w0, w1, w2, w3, w4, w5);\n"
+        "    static const char f_touch2[] BL_DC_STR = \"[touch state] off=%u lid=%u hit=%u ref=%u palm=%u skip=%u reb=%u/%u pin=%u\\n\";\n"
+        "    DD_PUT(f_touch2, &native_legacy_panel_off ? native_legacy_panel_off : 0u,\n"
+        "           &native_keyboard_lid_closed ? native_keyboard_lid_closed : 0u,\n"
+        "           &native_touch_detect ? native_touch_detect[0] : 0u, &native_touch_detect ? native_touch_detect[1] : 0u,\n"
+        "           &native_touch_detect ? native_touch_detect[2] : 0u, &native_touch_filter ? native_touch_filter[3] : 0u,\n"
+        "           &native_touch_filter ? native_touch_filter[1] : 0u, &native_touch_filter ? native_touch_filter[2] : 0u,\n"
+        "           native_touch_pin_level ? native_touch_pin_level() : 2u);\n"
         "  }\n",
-        "    DD_PUT(f_touch, native_touch_stage_done, &native_touch_frames ? native_touch_frames : 0u,\n"
-        "           &native_touch_error ? native_touch_error : 0, i0, i1, i2, w0, w1, w2, w3, w4, w5);\n"
+        "    static const char f_touch2[] BL_DC_STR = \"[touch state] off=%u lid=%u hit=%u ref=%u palm=%u skip=%u reb=%u/%u pin=%u\\n\";\n"
+        "    DD_PUT(f_touch2, &native_legacy_panel_off ? native_legacy_panel_off : 0u,\n"
+        "           &native_keyboard_lid_closed ? native_keyboard_lid_closed : 0u,\n"
+        "           &native_touch_detect ? native_touch_detect[0] : 0u, &native_touch_detect ? native_touch_detect[1] : 0u,\n"
+        "           &native_touch_detect ? native_touch_detect[2] : 0u, &native_touch_filter ? native_touch_filter[3] : 0u,\n"
+        "           &native_touch_filter ? native_touch_filter[1] : 0u, &native_touch_filter ? native_touch_filter[2] : 0u,\n"
+        "           native_touch_pin_level ? native_touch_pin_level() : 2u);\n"
         "  }\n"
         "  if (&sheng_pen_diag_format) {\n"
         "    char prow[384];\n"

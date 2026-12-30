@@ -92,6 +92,15 @@ def main() -> int:
     else:
         print(f"[SKIP] {gop_script}: found {os_count} '-Os' flags")
 
+    iris_script = args.device / "scripts/build-qcom-iris.py"
+    if iris_script.is_file():
+        replace_once(
+            iris_script,
+            "cmd += ['-Os', '-Wall',",
+            "cmd += ['-Oz', '-Wall',",
+            "build-qcom-iris.py switch '-Os' -> '-Oz' for __PRELINK_TEXT headroom",
+        )
+
     # 3. Update userdata.py flash_command label so generated JSON points to `macos`, never `userdata`
     userdata_py = args.unixnu / "scripts/unixnu/userdata.py"
     replace_once(
