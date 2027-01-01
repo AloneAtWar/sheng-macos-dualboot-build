@@ -48,6 +48,12 @@ jobs:
           path: device
           submodules: recursive
 
+      - name: Pin QcomIris submodule to 3944d594 (AV1/IOSurface #4)
+        run: |
+          git -C device/drivers/QcomIris fetch --depth=1 origin 3944d594347d39c4723e6fb41ac37018483e13e5
+          git -C device/drivers/QcomIris checkout --detach 3944d594347d39c4723e6fb41ac37018483e13e5
+          test "$(git -C device/drivers/QcomIris rev-parse HEAD)" = "3944d594347d39c4723e6fb41ac37018483e13e5"
+
       - name: Check out UniXNU core
         uses: actions/checkout@v4
         with:
@@ -75,12 +81,15 @@ jobs:
         with:
           python-version: '3.14'
 
-      - name: Apply dual-boot macos partition, online keyboard auth, and opt-in M80p stylus patches
+      - name: Apply dual-boot macos partition, online keyboard auth, opt-in M80p stylus, and QcomIris streaming patches
         run: |
           python3 repo/scripts/patch-dualboot-macos.py --unixnu UniXNU --device device
           python3 repo/scripts/patch-stylus-m80p.py --unixnu UniXNU --device device
+          python3 repo/scripts/patch-qcom-iris-streaming.py --device device
           grep -n 'wanted\[\]' device/drivers/ShengUfs/RootLayout.h
           grep -q 'no entry probe squares' UniXNU/scripts/patch-xnu-entry-probe.py
+          grep -q 'case cc("dcap"):' device/drivers/QcomIris/kernel/VtHost.cpp
+          grep -q 's->fullRange' device/drivers/QcomIris/kernel/VtHost.cpp
           python3 device/scripts/check-wn8030-host.py
           python3 device/scripts/check-devauth-host.py
           python3 device/scripts/check-sensors-fastrpc-host.py
@@ -121,6 +130,25 @@ jobs:
             -I device/drivers/QcaBluetooth/include -I device/drivers/QcaBluetooth/src \
             repo/tests/le_conn_param_test.c device/drivers/QcaBluetooth/src/qbt_core.c -o /tmp/le_conn_param_test
           /tmp/le_conn_param_test
+
+          ARM_SMMU_4K_DIR="$PWD/UniXNU/kits/ArmSmmu4K" sh device/drivers/QcomIris/tools/check.sh
+          rm -rf device/drivers/QcomIris/out
+          python3 device/scripts/check-vt-surface-cache-host.py
+          IRIS_DIR="$PWD/device/drivers/QcomIris"
+          IRIS_LINUX="$IRIS_DIR/deps/linux/drivers/media/platform/qcom/iris"
+          IRIS_CFLAGS="-std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -fsanitize=address,undefined -fno-sanitize-recover=all -I$IRIS_DIR/shim -I$IRIS_DIR/include -I$IRIS_DIR/src -I$IRIS_LINUX"
+          IRIS_CXXFLAGS="-std=gnu++20 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -fsanitize=address,undefined -fno-sanitize-recover=all -I$IRIS_DIR/tests/vt-stub -I$IRIS_DIR/include -I$IRIS_DIR/kernel -I$IRIS_DIR/shim -I$IRIS_LINUX"
+          xcrun --sdk macosx clang $IRIS_CFLAGS -c "$IRIS_LINUX/iris_vpu_buffer.c" -o /tmp/qi_vpu_buf.o
+          xcrun --sdk macosx clang $IRIS_CFLAGS -c "$IRIS_DIR/src/IrisBuffers.c" -o /tmp/qi_buffers.o
+          xcrun --sdk macosx clang $IRIS_CFLAGS -c "$IRIS_DIR/src/IrisHfi.c" -o /tmp/qi_hfi.o
+          xcrun --sdk macosx clang $IRIS_CFLAGS -c "$IRIS_DIR/src/IrisSession.c" -o /tmp/qi_session.o
+          xcrun --sdk macosx clang++ $IRIS_CXXFLAGS -c "$IRIS_DIR/kernel/IrisMedia.cpp" -o /tmp/qi_media.o
+          xcrun --sdk macosx clang++ $IRIS_CXXFLAGS -c "$IRIS_DIR/kernel/VtHost.cpp" -o /tmp/qi_vthost.o
+          xcrun --sdk macosx clang++ $IRIS_CXXFLAGS -c repo/tests/test_qcom_iris_streaming.cpp -o /tmp/qi_test.o
+          xcrun --sdk macosx clang++ -fsanitize=address,undefined -fno-sanitize-recover=all -pthread \
+            /tmp/qi_vpu_buf.o /tmp/qi_buffers.o /tmp/qi_hfi.o /tmp/qi_session.o \
+            /tmp/qi_media.o /tmp/qi_vthost.o /tmp/qi_test.o -o /tmp/test_qcom_iris_streaming
+          /tmp/test_qcom_iris_streaming
 
           bash repo/scripts/build-stylus-tools-macos.sh stylus-tools-out
           cp stylus-tools-out/stylus-tools-arm64.tar.gz stylus-tools-arm64.tar.gz
