@@ -32,13 +32,24 @@ Patches applied idempotently by this script (each is the upstream hunk, byte for
   3. UniXNU/QcomIris night/integration f6c11cee51aaaf6a05006bc508772c583b2d0077:
      fix(decoder): the frame's surface tells its users of its new content.
      IOSurface device_lock/device_unlock (seed update) around each frame written by DMA, through three __attribute__
-     ((weak_import)) board symbols (native_legacy_surface_lookup / _device_lock / _device_unlock) with a null guard.
+     ((weak_import)) board symbols (native_legacy_surface_lookup / _device_lock / _device_unlock).
        RE-ANCHORED: the weak_import declarations are inserted after `int proc_selfpid(void);` and surfaceWrite() before
        lookupSurface(): upstream anchors (native_adreno_service_wait_writers, lookupRefused) come from intervening encoder
        commits and do not exist at this base. The tests/vthost_host.cpp stubs are anchored after the proc_selfpid stub.
-       BOARD: UniXNU-sheng v1.0.0 (57c10652, 26C5035r) does NOT bind these three symbols (legacy-display-26C5035r.json
-       `bindings` has descriptor/width/height/stride/format/planes/create/allocate only), so on sheng they are null and
-       surfaceWrite() returns at once: a clean no-op, forward-compatible. No board binding is added here.
+       ADAPTED (compile-time gate QCOM_IRIS_SURFACE_SEED_HOOKS): the three weak_import declarations and the body of
+       surfaceWrite() are compiled only with -DQCOM_IRIS_SURFACE_SEED_HOOKS=1; without it surfaceWrite() is a no-op that
+       returns false and nothing refers to the symbols. Why: the static arm64e kernel link cannot leave a weak import undefined
+       (UniXNU/scripts/build-sheng-source-storage.py, build-fileset-release-reference.py), a weak stub would make every frame
+       call it and fail(84), and UniXNU-sheng v1.0.0 (57c10652, 26C5035r) and its upstream head d08f67e bind none of the three
+       (legacy-display-26C5035r.json has descriptor/width/height/stride/format/planes/create/allocate only). So the production
+       kernel and the null-hook host tests carry zero references to the symbols; the wired host test (and tools/check.sh's
+       vthost_host, whose stubs f6c11cee adds) compile VtHost.cpp with the define. No board binding is added here.
+       ADAPTED (direct-mode pairing): upstream locks a pool surface when a CAPTURE slot takes it (takeSurface) and unlocks it
+       when its frame goes out (emitFrame), but a surface the device never finished with -- a slot dropped by a failed
+       setUpDirect, by a source change's restartCapture, or by closeDevice -- stayed locked. Mapped::seedHeld records the lock
+       (true only when the call was made), surfaceLockForDevice()/surfaceUnlockHeld() take and release it, and
+       giveSurfacesBack() releases every held lock first, before the guest's pool is told to forget the surfaces (the lookup
+       needs the surface still the pool's). The copy-mode bracket around copyFrame is upstream's, byte for byte.
 
   4. UniXNU/QcomIris#13 (OPEN, draft) beb985f3a55301bbf97d2baff007eb93f4447945:
      fix(core): retry refused or timed-out firmware initialization.
@@ -542,8 +553,26 @@ def patch_4fb6f545_mid_stream_source_change(iris: Path) -> None:
 def patch_f6c11cee_surface_seed(iris: Path) -> None:
     vthost = iris / "kernel/VtHost.cpp"
     vthost_test = iris / "tests/vthost_host.cpp"
+    check_sh = iris / "tools/check.sh"
+
+    # ADAPTED: the lock's bookkeeping (see the module docstring): Mapped::seedHeld, set by takeSurface, cleared by emitFrame
+    # and giveSurfacesBack.
+    replace_once(
+        vthost,
+        "    uint32_t surfaceId = 0;\n"
+        "    uint8_t uuid[16] = {};\n"
+        "};\n",
+        "    uint32_t surfaceId = 0;\n"
+        "    // The surface's seed lock (surfaceWrite) is held from the slot taking the surface until its frame is out of it: released\n"
+        "    // by the emit, or by giveSurfacesBack for one the device never finished with.\n"
+        "    bool seedHeld = false;\n"
+        "    uint8_t uuid[16] = {};\n"
+        "};\n",
+        "VtHost.cpp Mapped::seedHeld (f6c11cee, direct-mode pairing adaptation)",
+    )
 
     # RE-ANCHORED: upstream anchors on native_adreno_service_wait_writers (an intervening encoder commit's line).
+    # ADAPTED: gated -- the kernel link cannot leave a weak import undefined, and no board binds these.
     replace_once(
         vthost,
         "int proc_selfpid(void);\n"
@@ -551,14 +580,19 @@ def patch_f6c11cee_surface_seed(iris: Path) -> None:
         "int proc_selfpid(void);\n"
         "// IOSurface's own, where the board binds them: the surface `id` as `task` knows it (retained), and the calls a driver makes\n"
         "// before and after its device writes one. The second advances the surface's seed (IOSurfaceGetSeed) unless `options` has bit 0.\n"
+        "// Compiled only with QCOM_IRIS_SURFACE_SEED_HOOKS: the kernel link cannot leave a weak import undefined (arm64e), and a board\n"
+        "// that binds none (sheng v1.0.0) keeps what it had -- surfaceWrite() below then tells nothing.\n"
+        "#ifdef QCOM_IRIS_SURFACE_SEED_HOOKS\n"
         "OSObject *native_legacy_surface_lookup(OSObject *root, uint32_t id, task_t task) __attribute__((weak_import));\n"
         "IOReturn native_legacy_surface_device_lock(OSObject *surface, uint32_t options) __attribute__((weak_import));\n"
         "IOReturn native_legacy_surface_device_unlock(OSObject *surface, uint32_t options) __attribute__((weak_import));\n"
+        "#endif\n"
         "ipc_space_t get_task_ipcspace(task_t task);\n",
-        "VtHost.cpp weak_import native_legacy_surface_* declarations (f6c11cee, re-anchored)",
+        "VtHost.cpp weak_import native_legacy_surface_* declarations (f6c11cee, re-anchored; gated by QCOM_IRIS_SURFACE_SEED_HOOKS)",
     )
 
     # RE-ANCHORED: upstream inserts after lookupRefused() (an intervening commit's function); here before lookupSurface().
+    # ADAPTED: the body is upstream's behind the gate (returning whether the call was made); without the gate a no-op.
     replace_once(
         vthost,
         "bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserClient *holder = nullptr,\n"
@@ -566,29 +600,58 @@ def patch_f6c11cee_surface_seed(iris: Path) -> None:
         "// The device is about to write the surface, or has. Users keep copies of a surface by its seed (Metal's RGB texture of a\n"
         "// 420v one), so a frame decoded into it without the second call is taken for the surface's previous one. AppleAVD brackets\n"
         "// each picture so (24A446, 0xfffffe00086e4de4 and 0xfffffe00086e5c3c).\n"
-        "void surfaceWrite(task_t task, uint32_t id, bool done) {\n"
-        "    if (!native_legacy_surface_lookup || !native_legacy_surface_device_lock || !native_legacy_surface_device_unlock) return;\n"
+        "#ifdef QCOM_IRIS_SURFACE_SEED_HOOKS\n"
+        "// True when the call was made.\n"
+        "bool surfaceWrite(task_t task, uint32_t id, bool done) {\n"
+        "    if (!native_legacy_surface_lookup || !native_legacy_surface_device_lock || !native_legacy_surface_device_unlock) return false;\n"
         "    IOService *root = surfaceRoot();\n"
         "    OSObject *surface = root && id ? native_legacy_surface_lookup(root, id, task) : nullptr;\n"
-        "    if (!surface) { failed(84, int32_t(id)); return; }\n"
+        "    if (!surface) { failed(84, int32_t(id)); return false; }\n"
         "    if (done) native_legacy_surface_device_unlock(surface, 0);\n"
         "    else native_legacy_surface_device_lock(surface, 0);\n"
         "    surface->release();\n"
+        "    return true;\n"
         "}\n"
+        "#else\n"
+        "// The board binds none of the calls: nothing to tell, and nothing is ever held.\n"
+        "bool surfaceWrite(task_t, uint32_t, bool) { return false; }\n"
+        "#endif\n"
         "\n"
         "bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserClient *holder = nullptr,\n"
         "                   IOReturn *outStatus = nullptr) {\n",
-        "VtHost.cpp surfaceWrite() with null guard (f6c11cee, re-anchored)",
+        "VtHost.cpp surfaceWrite() (f6c11cee, re-anchored; upstream body gated by QCOM_IRIS_SURFACE_SEED_HOOKS, no-op otherwise)",
+    )
+
+    # ADAPTED: the seed lock of a slot's surface, paired over the surface's life in the slot.
+    replace_once(
+        vthost,
+        "// A pool surface for CAPTURE slot `index` (its length already the device's): Dbuf, the layout checked, its pages wired and\n"
+        "// listed. False, the surface given back, when it does not fit or anything fails.\n"
+        "bool takeSurface(Session *s, unsigned index) {\n",
+        "// The seed lock of a slot's surface, paired over the surface's life in the slot (direct mode): taken with the surface, for\n"
+        "// the device to write into; released when its frame is out, or when the slot lets go of it with no frame out. Held only when\n"
+        "// the call was made, so a board that refuses the lookup (failed(84), once) is asked for no unlock.\n"
+        "inline void surfaceLockForDevice(Session *s, Mapped &m) { m.seedHeld = surfaceWrite(s->client->task, m.surfaceId, false); }\n"
+        "inline void surfaceUnlockHeld(Session *s, Mapped &m) {\n"
+        "    if (!m.seedHeld) return;\n"
+        "    m.seedHeld = false;\n"
+        "    surfaceWrite(s->client->task, __atomic_load_n(&m.surfaceId, __ATOMIC_ACQUIRE), true);\n"
+        "}\n"
+        "\n"
+        "// A pool surface for CAPTURE slot `index` (its length already the device's): Dbuf, the layout checked, its pages wired and\n"
+        "// listed. False, the surface given back, when it does not fit or anything fails.\n"
+        "bool takeSurface(Session *s, unsigned index) {\n",
+        "VtHost.cpp surfaceLockForDevice()/surfaceUnlockHeld() (f6c11cee, direct-mode pairing adaptation)",
     )
 
     replace_once(
         vthost,
         "    memory->performOperation(kIOMemoryIncoherentIOFlush, 0, m.length);\n"
         "    m.bytes = reinterpret_cast<uint8_t *>(uintptr_t(view.base + view.plane[0].offset));   // echoed by the device, never read here\n",
-        "    surfaceWrite(s->client->task, view.id, false);\n"
+        "    surfaceLockForDevice(s, m);\n"
         "    memory->performOperation(kIOMemoryIncoherentIOFlush, 0, m.length);\n"
         "    m.bytes = reinterpret_cast<uint8_t *>(uintptr_t(view.base + view.plane[0].offset));   // echoed by the device, never read here\n",
-        "VtHost.cpp takeSurface device_lock before the device writes (f6c11cee)",
+        "VtHost.cpp takeSurface device_lock before the device writes (f6c11cee, via surfaceLockForDevice)",
     )
 
     replace_once(
@@ -596,11 +659,25 @@ def patch_f6c11cee_surface_seed(iris: Path) -> None:
         "        if (buffer.memory) buffer.memory->performOperation(kIOMemoryIncoherentIOFlush, 0, buffer.length);\n"
         "        const bool sync = syncFrame(s, frame);\n",
         "        if (buffer.memory) buffer.memory->performOperation(kIOMemoryIncoherentIOFlush, 0, buffer.length);\n"
-        "        surfaceWrite(s->client->task, __atomic_load_n(&buffer.surfaceId, __ATOMIC_ACQUIRE), true);\n"
+        "        surfaceUnlockHeld(s, buffer);   // the device has written it; the frame goes out of it below\n"
         "        const bool sync = syncFrame(s, frame);\n",
-        "VtHost.cpp emitFrame direct path device_unlock after the device wrote (f6c11cee)",
+        "VtHost.cpp emitFrame direct path device_unlock after the device wrote (f6c11cee, via surfaceUnlockHeld)",
     )
 
+    # ADAPTED: a surface the device never finished with keeps its lock until the slot lets go of it: released before the pool
+    # is told to forget, the lookup needing the surface still the pool's.
+    replace_once(
+        vthost,
+        "// Every surface the slots still hold, back to the guest's pool (the session's end).\n"
+        "void giveSurfacesBack(Session *s) {\n",
+        "// Every surface the slots still hold, back to the guest's pool (the session's end). One the device never finished with\n"
+        "// still holds its seed lock: released first, while the pool still knows the surface.\n"
+        "void giveSurfacesBack(Session *s) {\n"
+        "    for (unsigned i = 0; i < s->captureCount; ++i) surfaceUnlockHeld(s, s->capture[i]);\n",
+        "VtHost.cpp giveSurfacesBack releases held seed locks first (f6c11cee, direct-mode pairing adaptation)",
+    )
+
+    # Upstream's call sites in emitFrame's copy path, byte for byte.
     replace_once(
         vthost,
         "        if (buffer.buffer) buffer.buffer->performOperation(kIOMemoryIncoherentIOFlush, 0, bytesused);\n"
@@ -613,6 +690,18 @@ def patch_f6c11cee_surface_seed(iris: Path) -> None:
         "    }\n",
         "VtHost.cpp emitFrame copy path device_lock/unlock around copyFrame (f6c11cee)",
     )
+
+    # ADAPTED: check.sh's vthost_host compiles VtHost.cpp with the gate on, so the stubs f6c11cee adds to vthost_host.cpp are
+    # what the object refers to.
+    if check_sh.is_file():
+        replace_once(
+            check_sh,
+            "vt_cxxflags=\"-std=gnu++20 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function "
+            "-fsanitize=address,undefined -DQCOM_IRIS_ENABLE_ENCODER=1 -DQCOM_IRIS_HEAP_TABLES=1 ",
+            "vt_cxxflags=\"-std=gnu++20 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function "
+            "-fsanitize=address,undefined -DQCOM_IRIS_ENABLE_ENCODER=1 -DQCOM_IRIS_HEAP_TABLES=1 -DQCOM_IRIS_SURFACE_SEED_HOOKS=1 ",
+            "tools/check.sh vthost_host with QCOM_IRIS_SURFACE_SEED_HOOKS=1 (f6c11cee gate)",
+        )
 
     # RE-ANCHORED test stubs: upstream anchors on the native_adreno stub (absent here); the wired path is exercised by check.sh.
     if vthost_test.is_file():

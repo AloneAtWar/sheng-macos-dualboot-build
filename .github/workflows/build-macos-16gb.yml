@@ -92,14 +92,21 @@ jobs:
           grep -q 'case cc("dcap"):' device/drivers/QcomIris/kernel/VtHost.cpp
           grep -q 's->fullRange' device/drivers/QcomIris/kernel/VtHost.cpp
           # QcomIris decoder/VPU v2: 3769fa53 frame limits (with max_mbpf in the bitstream query), 4fb6f545 mid-stream source
-          # change, f6c11cee surface seed, #13 retried init, and the sheng waitInit glue (latch cleared before the wait)
+          # change, f6c11cee surface seed behind QCOM_IRIS_SURFACE_SEED_HOOKS (the kernel link cannot leave a weak import
+          # undefined, and sheng v1.0.0 binds none of the calls), #13 retried init, and the sheng waitInit glue (latch
+          # cleared before the wait)
           grep -qF 'bool h264Interlaced(const uint8_t *nal, uint32_t n) {' device/drivers/QcomIris/kernel/VtHost.cpp
           grep -qF '.max_mbpf = frameLimits(f->pixelformat, false).macroblocks};' device/drivers/QcomIris/kernel/IrisMedia.cpp
           grep -qF 'if (!frameFits(frameLimits(f->pixelformat, false), f->width, f->height)) return Einval;' device/drivers/QcomIris/kernel/IrisMedia.cpp
           grep -qF 'IrisEventCaptureOff = 0x08000000' device/drivers/QcomIris/kernel/IrisMedia.h
           grep -qF 'sourceChangeLast' device/drivers/QcomIris/kernel/IrisMedia.cpp
           grep -qF 'bool restartCapture(Session *s) {' device/drivers/QcomIris/kernel/VtHost.cpp
-          grep -qF 'void surfaceWrite(task_t task, uint32_t id, bool done) {' device/drivers/QcomIris/kernel/VtHost.cpp
+          grep -qF '#ifdef QCOM_IRIS_SURFACE_SEED_HOOKS' device/drivers/QcomIris/kernel/VtHost.cpp
+          grep -qF 'bool surfaceWrite(task_t task, uint32_t id, bool done) {' device/drivers/QcomIris/kernel/VtHost.cpp
+          grep -qF 'bool surfaceWrite(task_t, uint32_t, bool) { return false; }' device/drivers/QcomIris/kernel/VtHost.cpp
+          grep -qF 'inline void surfaceUnlockHeld(Session *s, Mapped &m) {' device/drivers/QcomIris/kernel/VtHost.cpp
+          grep -qF 'for (unsigned i = 0; i < s->captureCount; ++i) surfaceUnlockHeld(s, s->capture[i]);' device/drivers/QcomIris/kernel/VtHost.cpp
+          grep -qF -- '-DQCOM_IRIS_SURFACE_SEED_HOOKS=1' device/drivers/QcomIris/tools/check.sh
           grep -qF 'let it own cleanup' device/drivers/QcomIris/src/IrisCore.c
           grep -qF 'WatchdogDuringInit' device/drivers/QcomIris/tests/core_host.c
           python3 - <<'EOF'
@@ -170,19 +177,31 @@ jobs:
             /tmp/qi_media.o /tmp/qi_vthost.o /tmp/qi_test.o -o /tmp/test_qcom_iris_streaming
           /tmp/test_qcom_iris_streaming
 
-          # QcomIris decoder/VPU v2 (3769fa53, 4fb6f545, f6c11cee, #13). The three weak_import surface hooks are null in the
-          # first build (sheng v1.0.0 binds none) and bound in the second; then the sheng waitInit glue under #13 in the old
-          # ordering (asserts the stale latch) and the new one (asserts the contract).
+          # QcomIris decoder/VPU v2 (3769fa53, 4fb6f545, f6c11cee, #13). qi_vthost.o above is the production object: VtHost.cpp
+          # compiled without QCOM_IRIS_SURFACE_SEED_HOOKS, so it refers to none of the IOSurface seed calls (the kernel link
+          # cannot leave a weak import undefined, and sheng v1.0.0 binds none). The two builds without the define link it: the
+          # full suite in copy mode, then the surface cases in direct mode (the kernel's default on device). The two builds with
+          # the define compile VtHost.cpp again and bind the calls in the test (TEST_SURFACE_HOOKS_WIRED), same two modes.
+          if nm -u /tmp/qi_vthost.o | grep -q native_legacy_surface_; then
+            echo "production VtHost.o refers to the surface seed hooks" >&2
+            exit 1
+          fi
+          IRIS_LINK="-fsanitize=address,undefined -fno-sanitize-recover=all -pthread"
+          IRIS_OBJS="/tmp/qi_vpu_buf.o /tmp/qi_buffers.o /tmp/qi_hfi.o /tmp/qi_session.o /tmp/qi_media.o"
           xcrun --sdk macosx clang++ $IRIS_CXXFLAGS -c repo/tests/test_qcom_iris_decoder_v2.cpp -o /tmp/qi_test_v2_null.o
-          xcrun --sdk macosx clang++ -fsanitize=address,undefined -fno-sanitize-recover=all -pthread \
-            /tmp/qi_vpu_buf.o /tmp/qi_buffers.o /tmp/qi_hfi.o /tmp/qi_session.o /tmp/qi_media.o /tmp/qi_vthost.o \
-            /tmp/qi_test_v2_null.o -o /tmp/test_qcom_iris_decoder_v2_null
+          xcrun --sdk macosx clang++ $IRIS_LINK $IRIS_OBJS /tmp/qi_vthost.o /tmp/qi_test_v2_null.o -o /tmp/test_qcom_iris_decoder_v2_null
           /tmp/test_qcom_iris_decoder_v2_null
-          xcrun --sdk macosx clang++ $IRIS_CXXFLAGS -DTEST_SURFACE_HOOKS_WIRED=1 -c repo/tests/test_qcom_iris_decoder_v2.cpp -o /tmp/qi_test_v2_wired.o
-          xcrun --sdk macosx clang++ -fsanitize=address,undefined -fno-sanitize-recover=all -pthread \
-            /tmp/qi_vpu_buf.o /tmp/qi_buffers.o /tmp/qi_hfi.o /tmp/qi_session.o /tmp/qi_media.o /tmp/qi_vthost.o \
-            /tmp/qi_test_v2_wired.o -o /tmp/test_qcom_iris_decoder_v2_wired
+          xcrun --sdk macosx clang++ $IRIS_CXXFLAGS -DTEST_VT_DIRECT=1 -c repo/tests/test_qcom_iris_decoder_v2.cpp -o /tmp/qi_test_v2_null_direct.o
+          xcrun --sdk macosx clang++ $IRIS_LINK $IRIS_OBJS /tmp/qi_vthost.o /tmp/qi_test_v2_null_direct.o -o /tmp/test_qcom_iris_decoder_v2_null_direct
+          /tmp/test_qcom_iris_decoder_v2_null_direct
+          IRIS_WIRED="-DQCOM_IRIS_SURFACE_SEED_HOOKS=1"
+          xcrun --sdk macosx clang++ $IRIS_CXXFLAGS $IRIS_WIRED -c "$IRIS_DIR/kernel/VtHost.cpp" -o /tmp/qi_vthost_wired.o
+          xcrun --sdk macosx clang++ $IRIS_CXXFLAGS $IRIS_WIRED -DTEST_SURFACE_HOOKS_WIRED=1 -c repo/tests/test_qcom_iris_decoder_v2.cpp -o /tmp/qi_test_v2_wired.o
+          xcrun --sdk macosx clang++ $IRIS_LINK $IRIS_OBJS /tmp/qi_vthost_wired.o /tmp/qi_test_v2_wired.o -o /tmp/test_qcom_iris_decoder_v2_wired
           /tmp/test_qcom_iris_decoder_v2_wired
+          xcrun --sdk macosx clang++ $IRIS_CXXFLAGS $IRIS_WIRED -DTEST_SURFACE_HOOKS_WIRED=1 -DTEST_VT_DIRECT=1 -c repo/tests/test_qcom_iris_decoder_v2.cpp -o /tmp/qi_test_v2_wired_direct.o
+          xcrun --sdk macosx clang++ $IRIS_LINK $IRIS_OBJS /tmp/qi_vthost_wired.o /tmp/qi_test_v2_wired_direct.o -o /tmp/test_qcom_iris_decoder_v2_wired_direct
+          /tmp/test_qcom_iris_decoder_v2_wired_direct
           for glue in 0 1; do
             xcrun --sdk macosx clang $IRIS_CFLAGS -DGLUE_CLEAR_BEFORE=$glue "$IRIS_DIR/src/IrisCore.c" "$IRIS_DIR/src/IrisSystem.c" \
               "$IRIS_DIR/src/IrisHfi.c" "$IRIS_DIR/src/IrisSession.c" "$IRIS_DIR/src/IrisBuffers.c" "$IRIS_LINUX/iris_vpu_buffer.c" \

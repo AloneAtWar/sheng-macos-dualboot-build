@@ -13,10 +13,13 @@
 //      FinishMs, nothing is dropped, the full-range Dpba is re-evaluated, and the device memory map is clean at close.
 //      Both LAST deliveries: the buffer's PSC_LAST flag, and the PSC_LAST info packet then a buffer the firmware gives
 //      back. An upsizing change in copy mode is cropped by copyFrame, never out of bounds.
-//   3. f6c11cee: with the board's symbols bound (TEST_SURFACE_HOOKS_WIRED) each frame brackets the pool surface with
-//      device_lock / device_unlock -- lock before the copy writes it, unlock after -- and a lookup the board refuses is
-//      reported (stage 84) with the frame still handed over. Without the define the three weak imports are null (sheng
-//      v1.0.0 binds none of them) and frames flow untouched: surfaceWrite returns at its first line.
+//   3. f6c11cee: VtHost.cpp compiles the three weak_import IOSurface calls only with QCOM_IRIS_SURFACE_SEED_HOOKS (the
+//      kernel link cannot leave a weak import undefined, and sheng v1.0.0 binds none). Built without it (production) the
+//      frames flow untouched and the object has no reference to the calls. Built with it (TEST_SURFACE_HOOKS_WIRED, in
+//      TEST_VT_DIRECT 0 or 1): in copy mode each frame's copy is bracketed by device_lock / device_unlock on the same
+//      surface; in direct mode (the default on device) a pool surface is locked when a CAPTURE slot takes it and released
+//      when its frame goes out -- or, a surface the device never finished with, when the slot lets go of it (the close, a
+//      source change) before the pool is told to forget it. A refused lookup is reported, with nothing left to release.
 //   4. QcomIris#13's core semantics are tests/core_host.c's (run by tools/check.sh); the sheng waitInit ordering it needs
 //      is tests/test_qcom_iris_init_glue.c's.
 
@@ -31,6 +34,7 @@
 #include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -59,6 +63,22 @@ extern "C" {
 #endif
 #ifdef QCOM_IRIS_HEAP_TABLES
 #error "test_qcom_iris_decoder_v2.cpp must be built with default production flags (QCOM_IRIS_HEAP_TABLES OFF)"
+#endif
+
+// The surface seed hooks (f6c11cee) exist in VtHost.cpp only when it is compiled with QCOM_IRIS_SURFACE_SEED_HOOKS: the two
+// builds of this test must agree with the object they link, or the hooks are either undefined or unused.
+#if defined(TEST_SURFACE_HOOKS_WIRED) && !defined(QCOM_IRIS_SURFACE_SEED_HOOKS)
+#error "TEST_SURFACE_HOOKS_WIRED needs VtHost.cpp compiled with -DQCOM_IRIS_SURFACE_SEED_HOOKS=1 (pass it here too)"
+#endif
+#if defined(QCOM_IRIS_SURFACE_SEED_HOOKS) && !defined(TEST_SURFACE_HOOKS_WIRED)
+#error "VtHost.cpp with QCOM_IRIS_SURFACE_SEED_HOOKS refers to the hooks this test defines only with TEST_SURFACE_HOOKS_WIRED"
+#endif
+
+// TEST_VT_DIRECT=1: the kernel's default mode on device (vt-direct=1), each CAPTURE slot a pool surface the device decodes
+// into; the test then runs the surface seed cases alone (the mode is read once per process). 0 (default): copy mode, the
+// full suite.
+#ifndef TEST_VT_DIRECT
+#define TEST_VT_DIRECT 0
 #endif
 
 using namespace vtwire;
@@ -97,7 +117,7 @@ extern "C" kern_return_t mach_port_deallocate(ipc_space_t, mach_port_name_t) { r
 
 bool PE_parse_boot_argn(const char *arg, void *ptr, int max_len) {
     if (!strcmp(arg, "vt-direct") && max_len >= 4) {
-        int v = 0; // Copy mode: exercises Dbuf/copyFrame/Demt and the requeue path of the source change.
+        int v = TEST_VT_DIRECT;
         memcpy(ptr, &v, 4);
         return true;
     }
@@ -105,43 +125,71 @@ bool PE_parse_boot_argn(const char *arg, void *ptr, int max_len) {
 }
 
 // ---- f6c11cee: the board's IOSurface calls, where bound ----
-// VtHost.cpp declares the three weak_import; a build with TEST_SURFACE_HOOKS_WIRED binds them (as a board that wired them
-// would, and as tests/vthost_host.cpp does), a build without leaves them null (sheng v1.0.0).
+// VtHost.cpp refers to the three weak_import only when compiled with QCOM_IRIS_SURFACE_SEED_HOOKS; a build of this test with
+// TEST_SURFACE_HOOKS_WIRED (and that define) binds them, as a board that wired them would and as tests/vthost_host.cpp does;
+// a build without compiles VtHost.cpp without the define (production: sheng v1.0.0 binds none, the object has no reference).
 #ifdef TEST_SURFACE_HOOKS_WIRED
-struct HookSurface : OSObject {};
+struct HookSurface : OSObject {
+    uint32_t id;
+    explicit HookSurface(uint32_t surfaceId) : id(surfaceId) {}
+};
 static std::atomic<uint32_t> gLookups{0}, gLocks{0}, gUnlocks{0};
 static std::atomic<bool> gRefuseLookup{false};
-static std::vector<uint32_t> gOrder;   // 0 = device_lock (about to write), 1 = device_unlock (written), in call order
+// Every lock paired on its own surface and released before the pool is told to forget it. The events in call order, as
+// (code, surface id): 0 = device_lock (about to be written), 1 = device_unlock (written), 2 = the guest is told to forget
+// pending surfaces (Dfub); gHeld: the surfaces whose lock is on.
+using HookEvent = std::pair<uint32_t, uint32_t>;
+static std::vector<HookEvent> gOrder;
+static std::map<uint32_t, bool> gHeld;
 static std::mutex gOrderMu;
+static void hookEvent(uint32_t code, uint32_t id) {
+    std::lock_guard<std::mutex> lk(gOrderMu);
+    if (code == 0) {
+        CHECK(!gHeld[id]);   // never locked twice
+        gHeld[id] = true;
+    } else if (code == 1) {
+        CHECK(gHeld[id]);    // never unlocked unheld
+        gHeld[id] = false;
+    } else {
+        for (const auto &held : gHeld) CHECK(!held.second);   // nothing held once the pool forgets
+    }
+    gOrder.emplace_back(code, id);
+}
 extern "C" OSObject *native_legacy_surface_lookup(OSObject *root, uint32_t id, task_t task) {
     (void)task;
     ++gLookups;
     CHECK(root != nullptr && id != 0);   // surfaceRoot() was found, and the id is the surface's
     if (gRefuseLookup) return nullptr;
-    return new HookSurface;
+    return new HookSurface{id};
 }
 extern "C" IOReturn native_legacy_surface_device_lock(OSObject *surface, uint32_t options) {
     CHECK(surface != nullptr && options == 0);
     ++gLocks;
-    std::lock_guard<std::mutex> lk(gOrderMu);
-    gOrder.push_back(0u);
+    hookEvent(0, static_cast<HookSurface *>(surface)->id);
     return kIOReturnSuccess;
 }
 extern "C" IOReturn native_legacy_surface_device_unlock(OSObject *surface, uint32_t options) {
     CHECK(surface != nullptr && options == 0);
     ++gUnlocks;
-    std::lock_guard<std::mutex> lk(gOrderMu);
-    gOrder.push_back(1u);
+    hookEvent(1, static_cast<HookSurface *>(surface)->id);
     return kIOReturnSuccess;
+}
+static void hookForget() { hookEvent(2, 0); }
+static size_t hookCount(uint32_t code) {
+    std::lock_guard<std::mutex> lk(gOrderMu);
+    return size_t(std::count_if(gOrder.begin(), gOrder.end(), [code](const HookEvent &e) { return e.first == code; }));
 }
 static void hookReset() {
     gLookups = gLocks = gUnlocks = 0;
     gRefuseLookup = false;
     std::lock_guard<std::mutex> lk(gOrderMu);
     gOrder.clear();
+    gHeld.clear();
 }
 #else
 static void hookReset() {}
+static void hookForget() {}
+static size_t hookCount(uint32_t) { return 0; }
 #endif
 
 // ---- Simulated IOSurfaceRoot & IOSurfaceRootUserClient ----
@@ -184,6 +232,8 @@ static void freeAllSurfaces() {
     gSurfaces.clear();
 }
 
+// What IOSurfaceRootUserClient's lookup hands back (LockResultBytes), as VtHost.cpp's lookupSurface reads it: the surface's
+// base, id, size, format and plane count, then a plane every 0x98 bytes from 0x88: width, height, offset, bytes per row.
 static void fillSurfaceLock(const SimSurface &s, void *out) {
     uint8_t *r = static_cast<uint8_t *>(out);
     memset(r, 0, 0xc68);
@@ -194,22 +244,14 @@ static void fillSurfaceLock(const SimSurface &s, void *out) {
     wr64(0x20, s.size);
     wr32(0x48, s.format);
     wr32(0x58, 2u);
-    const uint32_t bpp = surfaceBpp(s.format);
-    const uint32_t hAlign = (s.height + 31u) & ~31u;
-    // Plane 0 (luma)
-    wr32(0x60 + 0x00, s.width);
-    wr32(0x60 + 0x04, s.height);
-    wr32(0x60 + 0x08, s.stride);
-    wr32(0x60 + 0x0c, s.plane0Off);
-    wr64(0x60 + 0x10, uint64_t(s.stride) * hAlign);
-    wr32(0x60 + 0x18, bpp);
-    // Plane 1 (chroma)
-    wr32(0x60 + 0x20, s.width / 2u);
-    wr32(0x60 + 0x24, s.height / 2u);
-    wr32(0x60 + 0x28, s.stride);
-    wr32(0x60 + 0x2c, s.plane1Off);
-    wr64(0x60 + 0x30, uint64_t(s.stride) * (hAlign / 2u));
-    wr32(0x60 + 0x38, bpp * 2u);
+    wr64(0x88 + 0x00, s.width);
+    wr64(0x88 + 0x08, s.height);
+    wr64(0x88 + 0x18, s.plane0Off);
+    wr64(0x88 + 0x20, s.stride);
+    wr64(0x88 + 0x98 + 0x00, s.width / 2u);
+    wr64(0x88 + 0x98 + 0x08, s.height / 2u);
+    wr64(0x88 + 0x98 + 0x18, s.plane1Off);
+    wr64(0x88 + 0x98 + 0x20, s.stride);
 }
 
 class SimSurfaceClient : public IOUserClient2022 {
@@ -926,6 +968,8 @@ struct Guest {
     std::vector<std::pair<uint32_t, uint32_t>> dpbaSizes;
     std::vector<uint32_t> dbufFormats;
     std::vector<std::pair<uint32_t, uint32_t>> dbufSizes;
+    std::vector<int64_t> dbufFrames;   // each Dbuf's ,frm: 0 when a CAPTURE slot takes a pool surface (direct mode), the frame
+                                       // number when a frame's pixel buffer is asked for (copy mode)
     uint32_t demtOk = 0, demtDrop = 0;
 
     void reset(uint32_t w, uint32_t h, uint32_t initFmt) {
@@ -935,6 +979,7 @@ struct Guest {
         dpbaSizes.clear();
         dbufFormats.clear();
         dbufSizes.clear();
+        dbufFrames.clear();
         poolW = w;
         poolH = h;
         poolFmt = initFmt;
@@ -976,9 +1021,12 @@ struct Guest {
                 self->dpbaSizes.emplace_back(self->poolW, self->poolH);
             } else if (h.type == cc("Dbuf") && (h.flags & FlagHostRequest)) {
                 const uint32_t sid = self->nextSid++;
+                int64_t dbufFrame = -1;
+                CHECK(paramS64(bytes, size, cc(",frm"), dbufFrame));
                 allocSurface(sid, self->poolFmt, self->poolW, self->poolH);
                 self->dbufFormats.push_back(self->poolFmt);
                 self->dbufSizes.emplace_back(self->poolW, self->poolH);
+                self->dbufFrames.push_back(dbufFrame);
                 replySid = sid;
                 replyBuf.resize(160);
                 Writer w(replyBuf.data(), uint32_t(replyBuf.size()));
@@ -989,6 +1037,8 @@ struct Guest {
                 w.uuid(cc(",uui"), u);
                 replyBuf.resize(w.size());
                 needReply = true;
+            } else if (h.type == cc("Dfub")) {
+                hookForget();   // the guest's pool is told to forget pending surfaces: no seed lock may be on by then
             } else if (h.type == cc("Demt")) {
                 int32_t inf = 0;
                 paramS32(bytes, size, cc(",inf"), inf);
@@ -1518,6 +1568,8 @@ static void testFrameLimitsIoctl(void) {
 }
 
 // ---- Test 3: 4fb6f545 -- a source change in the middle of a stream is followed, with per-frame dfin ----
+static const uint32_t full = 0x36000003u, limited = 0x34000003u;   // HFI_PROP_SIGNAL_COLOR_INFO: present + full range / limited
+
 struct SourceChangeCase {
     const char *name;
     bool hevc;
@@ -1629,7 +1681,6 @@ static void runSourceChange(Guest &g, const SourceChangeCase &c) {
 }
 
 static void testSourceChange(Guest &g) {
-    const uint32_t full = 0x36000003u, limited = 0x34000003u;   // HFI_PROP_SIGNAL_COLOR_INFO: present + full range / limited
     runSourceChange(g, {"avc1 1920x1080 -> 1280x720, 8-bit limited, PSC_LAST on a buffer", false,
                         1920, 1080, 1280, 720, 8, 8, limited, limited, PscOnBuffer, false, false});
     runSourceChange(g, {"hvc1 1920x1080 -> 1280x720, 8-bit limited, PSC_LAST info packet then a buffer", true,
@@ -1650,9 +1701,10 @@ static void testSourceChange(Guest &g) {
 }
 
 // ---- Test 4: f6c11cee -- the surface's seed is told of each frame written, where the board binds the calls ----
+#if !TEST_VT_DIRECT
 static uint32_t testSurfaceSeed(Guest &g) {
     g.reset(1920, 1080, cc("420v"));
-    gNextBitDepth = (8u << 16) | 8u;
+    gNextBitDepth = (8u << 16) | 8;
     gNextColorInfo = 0;
     gNextEmitNoshowOnce = false;
     gNextDrcLast = NoDrc;
@@ -1673,7 +1725,7 @@ static uint32_t testSurfaceSeed(Guest &g) {
     CHECK(g.demtOk == 4 && g.demtDrop == 0);
 #ifdef TEST_SURFACE_HOOKS_WIRED
     // Copy mode: the copy path looks the surface up and locks it before the copy writes, looks it up and unlocks after:
-    // two lookups, one lock, one unlock a frame, always lock before unlock.
+    // two lookups, one lock, one unlock a frame, each unlock on the surface just locked.
     CHECK(gLocks.load() == 4);
     CHECK(gUnlocks.load() == 4);
     CHECK(gLookups.load() == 8);
@@ -1681,12 +1733,12 @@ static uint32_t testSurfaceSeed(Guest &g) {
         std::lock_guard<std::mutex> lk(gOrderMu);
         CHECK(gOrder.size() == 8);
         for (size_t i = 0; i < gOrder.size(); i += 2) {
-            CHECK(gOrder[i] == 0);
-            CHECK(gOrder[i + 1] == 1);
+            CHECK(gOrder[i].first == 0 && gOrder[i + 1].first == 1);
+            CHECK(gOrder[i].second == gOrder[i + 1].second);
         }
     }
 #else
-    // The three weak imports are null: surfaceWrite returns at once and the frames go as before (demtOk == 4 above).
+    // VtHost.cpp without QCOM_IRIS_SURFACE_SEED_HOOKS (production): surfaceWrite is a no-op and the frames go as before.
 #endif
     CHECK(vt_host_errors == errorsBefore);
     g.closeSession(uuid);
@@ -1710,12 +1762,125 @@ static uint32_t testSurfaceSeed(Guest &g) {
     g.closeSession(uuid2);
     freeAllSurfaces();
     gRefuseLookup = false;
-    printf("test_qcom_iris_decoder_v2: [PASS] f6c11cee surface seed hooks WIRED: lock/unlock bracket each frame; a refused lookup reported\n");
+    printf("test_qcom_iris_decoder_v2: [PASS] f6c11cee surface seed hooks WIRED (copy mode): lock/unlock bracket each frame; a refused lookup reported\n");
 #else
-    printf("test_qcom_iris_decoder_v2: [PASS] f6c11cee surface seed hooks NULL (sheng v1.0.0): frames flow untouched\n");
+    printf("test_qcom_iris_decoder_v2: [PASS] f6c11cee surface seed hooks COMPILED OUT (production, copy mode): frames flow untouched\n");
 #endif
     return expectedErrors;
 }
+#else
+// Direct mode, the kernel's default on device: each CAPTURE slot holds a pool surface the device decodes into. The seed lock
+// is taken with the surface (takeSurface, at the settings change that starts CAPTURE), released when its frame goes out
+// (emitFrame), and a surface the device never finished with is released where the slot lets go of it (giveSurfacesBack: a
+// source change, the close), before the guest's pool is told to forget it. 1280x720: the pool's layout (stride 1280, 736
+// rows) is the device's, so the slots go direct, every Dbuf asking for whatever frame (,frm 0).
+static bool allDbufTakeSurface(const Guest &g) {
+    if (g.dbufFrames.empty()) return false;
+    for (int64_t frame : g.dbufFrames)
+        if (frame != 0) return false;
+    return true;
+}
+
+static uint32_t testSurfaceSeed(Guest &g) {
+    const uint8_t uuid[16] = {0xF6, 0x21};
+    const auto hvcc = buildHvcC(0, 0);
+    const auto irap = makeLenPrefixedNal(kHevcIrap, sizeof kHevcIrap);
+    const auto pfrm = makeLenPrefixedNal(kHevcTrail, sizeof kHevcTrail);
+    gNextBitDepth = (8u << 16) | 8;
+    gNextColorInfo = 0;
+    gNextEmitNoshowOnce = false;
+    gNextDrcLast = NoDrc;
+
+    // (1) the slots take their surfaces at the first settings change; one frame comes out: its surface's lock was released
+    //     first, the others' at the close, before the pool forgets them
+    g.reset(1280, 720, cc("420v"));
+    hookReset();
+    const uint32_t errorsBefore = vt_host_errors;
+    g.openAndStart(uuid, cc("hvc1"), 1280, 720, cc("hvcC"), hvcc);
+    g.sendFrame(uuid, 1, irap);
+    g.waitCond([&] { return g.demtOk >= 1; });
+    CHECK(g.demtOk == 1 && g.demtDrop == 0);
+    CHECK(allDbufTakeSurface(g));   // the slots' surfaces, none asked for a frame: direct mode
+#ifdef TEST_SURFACE_HOOKS_WIRED
+    const uint32_t taken = gLocks.load();
+    CHECK(taken >= 2 && gUnlocks.load() == 1);   // the frame's surface (released) and at least one more slot's (held)
+    CHECK(gLookups.load() == taken + 1);
+#endif
+    CHECK(vt_host_errors == errorsBefore);
+    g.closeSession(uuid);
+    freeAllSurfaces();
+#ifdef TEST_SURFACE_HOOKS_WIRED
+    CHECK(gLocks.load() >= taken && gLocks.load() == gUnlocks.load());   // the slots' other surfaces: released at the close
+    CHECK(gLookups.load() == 2 * gLocks.load());
+    CHECK(hookCount(2) >= 1);                                            // the pool forgot them after the last release
+#endif
+
+    // (2) a stream: a frame out of a surface releases that surface's lock and the slot takes another; all paired at the close
+    g.reset(1280, 720, cc("420v"));
+    hookReset();
+    g.openAndStart(uuid, cc("hvc1"), 1280, 720, cc("hvcC"), hvcc);
+    for (int64_t fid = 1; fid <= 8; ++fid) {
+        g.sendFrame(uuid, fid, fid == 1 ? irap : pfrm);
+        if (fid == 1) g.waitCond([&] { return g.demtOk >= 1; });
+        g.waitCond([&] { return g.demtOk >= uint32_t(fid); });
+#ifdef TEST_SURFACE_HOOKS_WIRED
+        CHECK(gUnlocks.load() >= uint32_t(fid));   // every frame handed over released its surface first
+#endif
+    }
+    CHECK(g.demtOk == 8 && g.demtDrop == 0);
+    CHECK(allDbufTakeSurface(g));
+    CHECK(vt_host_errors == errorsBefore);
+#ifdef TEST_SURFACE_HOOKS_WIRED
+    CHECK(gUnlocks.load() == 8);   // one release a frame, none other yet: the slots still holding a surface are locked
+#endif
+    g.closeSession(uuid);
+    freeAllSurfaces();
+#ifdef TEST_SURFACE_HOOKS_WIRED
+    CHECK(gLocks.load() == gUnlocks.load());        // those: released at the close
+    CHECK(gLookups.load() == 2 * gLocks.load());
+#endif
+
+    // (3) a source change in the stream: the slots' surfaces (the device mid-frame on some) go back at restartCapture,
+    //     their locks released first; the new sequence's surfaces pair the same way
+    g.reset(1280, 720, cc("420v"));
+    hookReset();
+    runSourceChange(g, {"hvc1 8-bit limited -> 8-bit full range (direct mode)", true,
+                        1280, 720, 1280, 720, 8, 8, limited, full, PscOnBuffer, false, true});
+    CHECK(allDbufTakeSurface(g));
+#ifdef TEST_SURFACE_HOOKS_WIRED
+    CHECK(gLocks.load() >= 1 && gLocks.load() == gUnlocks.load());
+    CHECK(gLookups.load() == 2 * gLocks.load());
+    CHECK(hookCount(2) >= 2);   // the pool forgot the old sequence's surfaces at the change, the rest at the close
+#endif
+
+#ifdef TEST_SURFACE_HOOKS_WIRED
+    // (4) a board that refuses the lookup: reported once per surface taken (stage 84), no lock asked for and so none to
+    //     release at the frame; the frames still come out
+    g.reset(1280, 720, cc("420v"));
+    hookReset();
+    gRefuseLookup = true;
+    const uint32_t errorsBefore4 = vt_host_errors;
+    g.openAndStart(uuid, cc("hvc1"), 1280, 720, cc("hvcC"), hvcc);
+    for (int64_t fid = 1; fid <= 3; ++fid) {
+        g.sendFrame(uuid, fid, fid == 1 ? irap : pfrm);
+        if (fid == 1) g.waitCond([&] { return g.demtOk >= 1; });
+        g.waitCond([&] { return g.demtOk >= uint32_t(fid); });
+    }
+    CHECK(g.demtOk == 3 && g.demtDrop == 0 && allDbufTakeSurface(g));
+    g.closeSession(uuid);
+    freeAllSurfaces();
+    gRefuseLookup = false;
+    CHECK(gLocks.load() == 0 && gUnlocks.load() == 0);
+    CHECK(gLookups.load() >= 4 && vt_host_errors - errorsBefore4 == gLookups.load());   // one report a lookup, none at the frame
+    CHECK(vt_host_error_stage == 84);
+    printf("test_qcom_iris_decoder_v2: [PASS] f6c11cee surface seed hooks WIRED (direct mode): each surface's lock released at its frame, or at the close / the source change before the pool forgets it; a refused lookup reported once\n");
+    return vt_host_errors - errorsBefore4;
+#else
+    printf("test_qcom_iris_decoder_v2: [PASS] f6c11cee surface seed hooks COMPILED OUT (production, direct mode): frames flow untouched\n");
+    return 0;
+#endif
+}
+#endif
 
 int main(void) {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1727,10 +1892,15 @@ int main(void) {
     g.host = vt_host_client_open(&g, Guest::onSend, current_task(), proc_selfpid());
     CHECK(g.host != nullptr);
 
+#if TEST_VT_DIRECT
+    // The mode is read once per process: this build runs the surface seed cases alone.
+    const uint32_t expectedErrors = testSurfaceSeed(g);
+#else
     testRefuseUndecodable(g);
     testFrameLimitsIoctl();
     testSourceChange(g);
     const uint32_t expectedErrors = testSurfaceSeed(g);
+#endif
 
     vt_host_client_close(g.host);
     stopFw();
