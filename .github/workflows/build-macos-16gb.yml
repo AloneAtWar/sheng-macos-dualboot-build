@@ -81,15 +81,35 @@ jobs:
         with:
           python-version: '3.14'
 
-      - name: Apply dual-boot macos partition, online keyboard auth, opt-in M80p stylus, and QcomIris streaming patches
+      - name: Apply dual-boot macos partition, online keyboard auth, opt-in M80p stylus, and QcomIris streaming + decoder/VPU v2 patches
         run: |
           python3 repo/scripts/patch-dualboot-macos.py --unixnu UniXNU --device device
           python3 repo/scripts/patch-stylus-m80p.py --unixnu UniXNU --device device
           python3 repo/scripts/patch-qcom-iris-streaming.py --device device
+          python3 repo/scripts/patch-qcom-iris-decoder-v2.py --device device
           grep -n 'wanted\[\]' device/drivers/ShengUfs/RootLayout.h
           grep -q 'no entry probe squares' UniXNU/scripts/patch-xnu-entry-probe.py
           grep -q 'case cc("dcap"):' device/drivers/QcomIris/kernel/VtHost.cpp
           grep -q 's->fullRange' device/drivers/QcomIris/kernel/VtHost.cpp
+          # QcomIris decoder/VPU v2: 3769fa53 frame limits (with max_mbpf in the bitstream query), 4fb6f545 mid-stream source
+          # change, f6c11cee surface seed, #13 retried init, and the sheng waitInit glue (latch cleared before the wait)
+          grep -qF 'bool h264Interlaced(const uint8_t *nal, uint32_t n) {' device/drivers/QcomIris/kernel/VtHost.cpp
+          grep -qF '.max_mbpf = frameLimits(f->pixelformat, false).macroblocks};' device/drivers/QcomIris/kernel/IrisMedia.cpp
+          grep -qF 'if (!frameFits(frameLimits(f->pixelformat, false), f->width, f->height)) return Einval;' device/drivers/QcomIris/kernel/IrisMedia.cpp
+          grep -qF 'IrisEventCaptureOff = 0x08000000' device/drivers/QcomIris/kernel/IrisMedia.h
+          grep -qF 'sourceChangeLast' device/drivers/QcomIris/kernel/IrisMedia.cpp
+          grep -qF 'bool restartCapture(Session *s) {' device/drivers/QcomIris/kernel/VtHost.cpp
+          grep -qF 'void surfaceWrite(task_t task, uint32_t id, bool done) {' device/drivers/QcomIris/kernel/VtHost.cpp
+          grep -qF 'let it own cleanup' device/drivers/QcomIris/src/IrisCore.c
+          grep -qF 'WatchdogDuringInit' device/drivers/QcomIris/tests/core_host.c
+          python3 - <<'EOF'
+          import pathlib
+          glue = pathlib.Path("device/package/VideoProbe.cpp").read_text()
+          wait = glue[glue.index("bool waitInit("):]
+          wait = wait[:wait.index("}\n")]
+          assert wait.index("v.initSignalled = false;") < wait.index("IOLockSleepDeadline"), "waitInit must clear the latch before the wait"
+          print("VideoProbe.cpp waitInit: latch cleared before the wait")
+          EOF
           python3 device/scripts/check-wn8030-host.py
           python3 device/scripts/check-devauth-host.py
           python3 device/scripts/check-sensors-fastrpc-host.py
@@ -149,6 +169,26 @@ jobs:
             /tmp/qi_vpu_buf.o /tmp/qi_buffers.o /tmp/qi_hfi.o /tmp/qi_session.o \
             /tmp/qi_media.o /tmp/qi_vthost.o /tmp/qi_test.o -o /tmp/test_qcom_iris_streaming
           /tmp/test_qcom_iris_streaming
+
+          # QcomIris decoder/VPU v2 (3769fa53, 4fb6f545, f6c11cee, #13). The three weak_import surface hooks are null in the
+          # first build (sheng v1.0.0 binds none) and bound in the second; then the sheng waitInit glue under #13 in the old
+          # ordering (asserts the stale latch) and the new one (asserts the contract).
+          xcrun --sdk macosx clang++ $IRIS_CXXFLAGS -c repo/tests/test_qcom_iris_decoder_v2.cpp -o /tmp/qi_test_v2_null.o
+          xcrun --sdk macosx clang++ -fsanitize=address,undefined -fno-sanitize-recover=all -pthread \
+            /tmp/qi_vpu_buf.o /tmp/qi_buffers.o /tmp/qi_hfi.o /tmp/qi_session.o /tmp/qi_media.o /tmp/qi_vthost.o \
+            /tmp/qi_test_v2_null.o -o /tmp/test_qcom_iris_decoder_v2_null
+          /tmp/test_qcom_iris_decoder_v2_null
+          xcrun --sdk macosx clang++ $IRIS_CXXFLAGS -DTEST_SURFACE_HOOKS_WIRED=1 -c repo/tests/test_qcom_iris_decoder_v2.cpp -o /tmp/qi_test_v2_wired.o
+          xcrun --sdk macosx clang++ -fsanitize=address,undefined -fno-sanitize-recover=all -pthread \
+            /tmp/qi_vpu_buf.o /tmp/qi_buffers.o /tmp/qi_hfi.o /tmp/qi_session.o /tmp/qi_media.o /tmp/qi_vthost.o \
+            /tmp/qi_test_v2_wired.o -o /tmp/test_qcom_iris_decoder_v2_wired
+          /tmp/test_qcom_iris_decoder_v2_wired
+          for glue in 0 1; do
+            xcrun --sdk macosx clang $IRIS_CFLAGS -DGLUE_CLEAR_BEFORE=$glue "$IRIS_DIR/src/IrisCore.c" "$IRIS_DIR/src/IrisSystem.c" \
+              "$IRIS_DIR/src/IrisHfi.c" "$IRIS_DIR/src/IrisSession.c" "$IRIS_DIR/src/IrisBuffers.c" "$IRIS_LINUX/iris_vpu_buffer.c" \
+              repo/tests/test_qcom_iris_init_glue.c -o /tmp/test_qcom_iris_init_glue_$glue
+            /tmp/test_qcom_iris_init_glue_$glue
+          done
 
           bash repo/scripts/build-stylus-tools-macos.sh stylus-tools-out
           cp stylus-tools-out/stylus-tools-arm64.tar.gz stylus-tools-arm64.tar.gz
