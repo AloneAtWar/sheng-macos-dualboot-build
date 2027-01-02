@@ -13,7 +13,8 @@ Patches applied idempotently by this script (each is the upstream hunk, byte for
      (max side 4096, MBPF 36864) with kVTVideoDecoderUnsupportedDataFormatErr; accepts 8K portrait (4320x7680, MBPF 138240).
        ADAPTED: IrisMedia.cpp DECODER hunks only (FrameLimits helpers, setFormat, enumFramesizes). The encoder hunks
        (encSetFormat, encEnumFramesizes) and the encoder assertion in tests/vthost_host.cpp depend on intervening encoder
-       commits (FourccP010, 656db11) and are NOT ported: MinWidth..MaxHeight stay for the encoder paths, so encoder code is
+       commits (FourccP010, 656db11) and are NOT ported: MinWidth..MaxHeight stay for the encoder paths (guarded under
+       #ifdef QCOM_IRIS_ENABLE_ENCODER so decoder-only builds do not trigger -Wunused-const-variable), so encoder code is
        byte-identical to Plan A (QCOM_IRIS_ENABLE_ENCODER stays OFF in production).
        ADAPTED (one field): setFormat's bitstream-buffer query gets .max_mbpf = frameLimits(codec, false).macroblocks. The
        query omitted it, and above 4K's 36864 macroblocks iris_dec_bitstream_buffer_size sizes the bitstream buffer from
@@ -113,13 +114,17 @@ def patch_3769fa53_refuse_undecodable(iris: Path) -> None:
     media = iris / "kernel/IrisMedia.cpp"
     vthost = iris / "kernel/VtHost.cpp"
 
-    # ADAPTED (decoder-only): keep MinWidth..MaxHeight for the encoder paths; add the shared FrameLimits helpers after them.
+    # ADAPTED (decoder-only): guard MinWidth..MaxHeight under #ifdef QCOM_IRIS_ENABLE_ENCODER (only the unported
+    # encoder paths still reference them; decoder-only builds otherwise fail Apple Clang -Werror,-Wunused-const-variable)
+    # and add the shared FrameLimits helpers after them.
     replace_once(
         media,
         "constexpr uint32_t MinWidth = 96, MinHeight = 96, MaxWidth = 8192, MaxHeight = 4352;   /* platform_inst_cap_sm8550 */\n"
         "\n"
         "struct Slot {\n",
+        "#ifdef QCOM_IRIS_ENABLE_ENCODER\n"
         "constexpr uint32_t MinWidth = 96, MinHeight = 96, MaxWidth = 8192, MaxHeight = 4352;   /* platform_inst_cap_sm8550 */\n"
+        "#endif\n"
         "/* FRAME_WIDTH, FRAME_HEIGHT and MBPF of instance_cap_data_kalama (msm_vidc_kalama.c): the least and largest side, either way up, and\n"
         " * the 16x16 macroblocks of a frame. */\n"
         "struct FrameLimits { uint32_t min, max, macroblocks; };\n"
